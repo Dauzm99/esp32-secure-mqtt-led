@@ -1,45 +1,55 @@
-# ESP32 MQTT LED Control — Version 1.1 (`v1.1`) Documentation
+# ESP32 MQTT LED Control — Version 2 (`v2`) Documentation
 
 ## 1. Overview
 
-**Version 1.1 (`v1.1`)** upgrades the ESP32 from a unidirectional subscriber into a **bidirectional MQTT client (both Subscriber and Publisher)**.
+**Version 2 (`v2`)** is a major architectural and security overhaul. It removes all dependency on external public cloud brokers (`broker.emqx.io`) and eliminates hardcoded credentials from firmware source code.
 
-In `v1`, all operational logs (connection confirmations, received commands, LED state transitions, and invalid command errors) were visible only on the local USB Serial Monitor. In `v1.1`, the ESP32 simultaneously prints every operational log to the Serial Monitor **and** publishes it over MQTT to a dedicated status topic (`esp32/led/status`). This enables remote operators using **MQTTX** to receive real-time acknowledgments and telemetry without needing a USB cable connected to the board.
+In `v2`, the MQTT broker is self-hosted locally on an **Arch Linux laptop** using **Eclipse Mosquitto** over **TLS 1.2+ (`MQTTS`, port `8883`)**. The architecture implements **Server-Side TLS Authentication** (the ESP32 and MQTTX verify the Mosquitto server's certificate against a pinned self-signed Root CA, while Mosquitto does **not** require client certificates) combined with **MQTT Username/Password Authentication** (`allow_anonymous false`). On the ESP32 side, Wi-Fi and MQTT credentials are entered once interactively over Serial Monitor and persisted in **AES-128-CTR encrypted Non-Volatile Storage (NVS)**.
 
-### What Changed from `v1` → `v1.1`
-- Added a dedicated publish topic: `MQTT_PUBLISH_TOPIC = "esp32/led/status"`.
-- Introduced a centralized dual-output helper function: `logMessage(const String& msg)`.
-- Routed all MQTT connection, subscription, command receipt, LED state change, and error messages through `logMessage()`.
+### What Changed from `v1.1` → `v2`
+- **Local Server-Side Broker:** Replaced public EMQX (`broker.emqx.io:1883`) with a local **Mosquitto** broker running on the operator's laptop on port **`8883`**.
+- **Transport Encryption (MQTTS / TLS 1.2+):** Switched from `WiFiClient` to `WiFiClientSecure` with a pinned Root CA certificate (`ca_cert.h`).
+- **Server-Side TLS Auth + Password Auth:**
+  - Server authenticates to clients via `server.crt` signed by `ca.crt` (with Subject Alternative Names for the laptop's LAN IP, `127.0.0.1`, and `localhost`).
+  - Mosquitto sets `require_certificate false` (no mutual TLS / client certificates required).
+  - Clients (ESP32 and MQTTX) authenticate to Mosquitto using hashed credentials in `mosquitto/passwd`.
+- **Encrypted NVS Storage (`nvs_creds.h`):** Eliminated hardcoded Wi-Fi/MQTT secrets; credentials are provisioned on first boot via Serial Monitor and encrypted at rest using **AES-128-CTR** keyed to the ESP32's hardware eFuse MAC.
+- **Runtime Credential Reset:** Typing `RESET` in Serial Monitor wipes NVS and restarts the ESP32 into first-time setup.
+- **NTP Time Synchronization:** Added `syncTime()` so TLS certificate validity dates can be checked (with graceful fallback on offline LANs).
+- **Updated Topic Namespace:** Migrated from `esp32/led` / `esp32/led/status` to `led/control` / `led/status` with fixed Client ID `esp32-led-subscriber`.
 
 ---
 
 ## 2. System Architecture
 
 ```mermaid
-flowchart LR
-    subgraph Laptop["Operator Laptop"]
-        MQTTX["MQTTX Client\n(Publisher + Subscriber)"]
+flowchart TD
+    subgraph Laptop["Arch Linux Laptop (<LAPTOP_LAN_IP>)"]
+        MQTTX["MQTTX Client\n(Publisher / Subscriber)\nVerifies ca.crt + User/Pass"]
+        Mosquitto["Eclipse Mosquitto Broker\nPort 8883 (TLS 1.2+)\nrequire_certificate false\nallow_anonymous false (passwd)"]
+        MQTTX -- "MQTTS (TLS 1.2+)\nlocalhost:8883" --> Mosquitto
     end
 
-    subgraph Cloud["Public Internet"]
-        EMQX["EMQX Public Broker\nbroker.emqx.io:1883\n(Plain TCP, Anonymous)"]
+    Router["Wi-Fi Router (Local LAN)"]
+
+    subgraph ESP32["ESP32 DevKit (MQTTS Client)"]
+        NVS["Encrypted NVS ('creds')\nAES-128-CTR + HW TRNG IV\n(nvs_creds.h)"]
+        TLS["WiFiClientSecure\nPinned Root CA (ca_cert.h)\nNTP Clock Sync"]
+        MQTT["PubSubClient\nAuth: mqttUser / mqttPass"]
+        GPIO["GPIO 2 Output\n(onMqttMessage)"]
+        NVS -- "Decrypts 5 creds on boot" --> TLS
+        TLS --> MQTT
+        MQTT --> GPIO
     end
 
-    subgraph Local["Local Network & Hardware"]
-        Router["Wi-Fi Router\n(2.4 GHz)"]
-        ESP32["ESP32 DevKit\n(Subscriber + Publisher)\nPubSubClient"]
-        LED(("LED\nGPIO 2"))
-        Serial["USB Serial Monitor\n(115200 baud)"]
-    end
+    LED(("LED\nGPIO 2"))
 
-    MQTTX -- "Publish Commands\nTopic: esp32/led" --> EMQX
-    EMQX -- "Deliver Commands\nTopic: esp32/led" --> Router
-    Router --> ESP32
-    ESP32 -- "Publish Status Logs\nTopic: esp32/led/status" --> Router
-    Router --> EMQX
-    EMQX -- "Deliver Status Logs\nTopic: esp32/led/status" --> MQTTX
-    ESP32 -- "digitalWrite(HIGH/LOW)" --> LED
-    ESP32 -. "Mirrored Local Logs" .-> Serial
+    Mosquitto -- "Encrypted TLS TCP\nled/control : ON / OFF" --> Router
+    Router --> TLS
+    TLS -. "Encrypted TLS TCP\nled/status : LED turned ON/OFF" .-> Router
+    Router -.-> Mosquitto
+    Mosquitto -.-> MQTTX
+    GPIO --> LED
 ```
 
 ---
@@ -47,89 +57,177 @@ flowchart LR
 ## 3. Directory & File Structure
 
 ```text
-v1.1/
+v2/
 ├── MQTT/
-│   └── MQTT.ino            # ESP32 Arduino sketch (bidirectional EMQX subscriber + publisher)
-├── CODE_EXPLANATION.md     # Line-by-line diff explanation of publisher additions
+│   ├── MQTT.ino            # Main ESP32 sketch (MQTTS client, NVS provisioning, LED control)
+│   ├── nvs_creds.h         # AES-128-CTR encrypted NVS credential manager
+│   └── ca_cert.h           # Root CA certificate C header (auto-generated by generate_certs.sh)
+├── mosquitto/
+│   ├── mosquitto.conf      # Mosquitto TLS 1.2+ & password authentication configuration
+│   ├── generate_certs.sh   # OpenSSL PKI generator (Root CA + SAN Server Cert + ca_cert.h export)
+│   ├── passwd              # Hashed Mosquitto username/password database (chmod 600)
+│   └── certs/              # Generated ca.crt, ca.key, server.crt, server.key
+├── sys_architerture.png    # Reference system architecture diagram
+├── README.md               # Quick-start & setup guide
+├── CODE_EXPLANATION.md     # Line-by-line walkthrough of all 5 source/config files
+├── rewritten.md            # Summary of v2 migration changes
 └── DOCUMENTATION.md        # This comprehensive technical documentation
 ```
 
 ---
 
-## 4. MQTT Topic Design & Loop Prevention
+## 4. Security Architecture Deep Dive
 
-### Topic Map
+### 4.1 Server-Side TLS & Public Key Infrastructure (PKI)
+`mosquitto/generate_certs.sh <LAPTOP_LAN_IP>` builds a complete private PKI using OpenSSL:
+1. **Root Certificate Authority (`ca.key` + `ca.crt`)**:
+   - 2048-bit RSA key, SHA-256 self-signed X.509 certificate valid for `3650` days (`10` years).
+   - Subject: `/CN=ESP32-LED-MQTT-CA` with `basicConstraints=critical,CA:TRUE` and `keyUsage=critical,keyCertSign,cRLSign`.
+2. **Server Certificate (`server.key` + `server.crt`)**:
+   - 2048-bit RSA key, signed by `ca.crt` with `basicConstraints=CA:FALSE`, `keyUsage=digitalSignature,keyEncipherment`, `extendedKeyUsage=serverAuth`.
+   - **Subject Alternative Name (SAN):** `IP:<LAPTOP_LAN_IP>,IP:127.0.0.1,DNS:localhost`.
+   - Modern TLS stacks (mbedTLS on ESP32 and OpenSSL/Node in MQTTX) validate the server's IP/hostname against the SAN extension.
+3. **Automatic Firmware Embedding (`MQTT/ca_cert.h`)**:
+   - The script writes `ca.crt` into a C raw string literal `static const char CA_CERT[]` inside `MQTT/ca_cert.h`.
+   - On boot, `tlsClient.setCACert(CA_CERT)` pins this Root CA so the ESP32 rejects any untrusted or MITM broker.
+4. **Verification & Permissions**:
+   - Runs `openssl verify -CAfile certs/ca.crt certs/server.crt`.
+   - Sets `chmod 600` on `ca.key` and `server.key`.
 
-| Direction | Constant | Topic | Purpose |
-| :--- | :--- | :--- | :--- |
-| **Inbound (ESP32 Subscribes)** | `MQTT_TOPIC` | `esp32/led` | Receives control commands (`ON`, `OFF`, `1`, `0`, `TRUE`, `FALSE`) |
-| **Outbound (ESP32 Publishes)** | `MQTT_PUBLISH_TOPIC` | `esp32/led/status` | Broadcasts acknowledgments, connection events, and error logs |
+### 4.2 Mosquitto Broker Configuration (`mosquitto/mosquitto.conf`)
+```conf
+listener 8883
+cafile certs/ca.crt
+certfile certs/server.crt
+keyfile certs/server.key
+tls_version tlsv1.2
+require_certificate false
 
-### Why Separate Topics Are Mandatory
-If the ESP32 published its status messages back onto `esp32/led` (the same topic it subscribes to), the broker would immediately reflect those messages back to the ESP32:
-1. ESP32 publishes `"LED turned ON"` to `esp32/led`.
-2. ESP32 receives `"LED turned ON"` in `mqtt_callback()`.
-3. `mqtt_callback()` treats it as an unrecognized command and publishes `"Unknown command. Send ON/OFF or 1/0."`.
-4. The cycle repeats indefinitely, creating a **publish-subscribe feedback storm**.
+allow_anonymous false
+password_file passwd
 
-Separating command input (`esp32/led`) from telemetry output (`esp32/led/status`) cleanly eliminates self-triggering loops.
-
----
-
-## 5. Firmware Design & Key Additions
-
-### 5.1 Centralized Dual-Output Helper: `logMessage()`
-```cpp
-void logMessage(const String& msg) {
-  Serial.println(msg);
-  if (mqttClient.connected()) {
-    mqttClient.publish(MQTT_PUBLISH_TOPIC, msg.c_str());
-  }
-}
+log_type all
 ```
-- **Pass-by-const-reference (`const String&`):** Avoids unnecessary heap allocations and string copies on the ESP32.
-- **Connection Guard (`mqttClient.connected()`):** Ensures `publish()` is only attempted when an active broker session exists, preventing silent failures or dropped packets during reconnects.
-- **C-string Conversion (`msg.c_str()`):** Adapts Arduino `String` to the `const char*` signature required by `PubSubClient::publish()`.
+- **Why `require_certificate false`?** Enforces **server-side TLS authentication** (1-way TLS). Both client and broker communicate over an encrypted TLS tunnel, the client verifies the broker's identity, and the broker authenticates the client at the MQTT layer via username and password rather than client X.509 certificates.
+- **Why `allow_anonymous false`?** Rejects any MQTT `CONNECT` packet lacking valid credentials matching `mosquitto/passwd`.
 
-### 5.2 Outbound Status Events Published to `esp32/led/status`
+### 4.3 Encrypted NVS Credential Storage (`MQTT/nvs_creds.h`)
+All 5 runtime secrets are stored in the ESP32's Non-Volatile Storage (`Preferences` namespace `"creds"`):
 
-| Trigger Location | Published Payload | Description |
+| NVS Key | `Credentials` Field | Description |
 | :--- | :--- | :--- |
-| `reconnect()` (on connect) | `MQTT connected! Client ID: esp32_led_<hex>` | Announces ESP32 online presence and unique MAC-derived Client ID |
-| `reconnect()` (on subscribe) | `Subscribed to topic: esp32/led` | Confirms the ESP32 is ready to accept commands |
-| `mqtt_callback()` (on receive) | `Message arrived [esp32/led]: <CMD>` | Echoes normalized incoming command for remote auditability |
-| `mqtt_callback()` (`ON`/`1`/`TRUE`) | `LED turned ON` | Confirms `GPIO 2` driven `HIGH` |
-| `mqtt_callback()` (`OFF`/`0`/`FALSE`) | `LED turned OFF` | Confirms `GPIO 2` driven `LOW` |
-| `mqtt_callback()` (other) | `Unknown command. Send ON/OFF or 1/0.` | Reports malformed or unsupported payload |
+| `"ssid"` | `wifiSsid` | Wi-Fi network SSID |
+| `"pass"` | `wifiPass` | Wi-Fi password (optional for open networks) |
+| `"mhost"` | `mqttHost` | Laptop Mosquitto broker LAN IPv4 address |
+| `"muser"` | `mqttUser` | Mosquitto username |
+| `"mpass"` | `mqttPass` | Mosquitto password |
 
-> **Note:** Early boot and Wi-Fi connection logs inside `setup_wifi()` and pre-connect retry logs inside `reconnect()` remain `Serial`-only because the MQTT session is not yet established at those stages.
+**Cryptographic Design:**
+- **Key Derivation (`deriveDeviceKey`):** Combines a 16-byte fixed salt (`"LED_MQTT_NVS_V2!"`) with the ESP32's unique 64-bit hardware eFuse MAC (`ESP.getEfuseMac()`) via byte-wise XOR to produce a device-bound 128-bit AES key. An NVS flash dump copied to another ESP32 will not decrypt to valid credentials.
+- **Cipher & Mode (`aesCtrCrypt`):** Uses ESP-IDF's `mbedtls_aes_crypt_ctr` (**AES-128-CTR**). Because CTR is a symmetric stream mode, the same function handles both encryption and decryption.
+- **Random IV per Write (`putEncrypted`):** Generates a fresh 16-byte Initialization Vector (IV) from the ESP32 hardware True Random Number Generator (`esp_random()`), encrypts the plaintext, and stores the concatenated blob `[16-byte IV | ciphertext]` via `prefs.putBytes()`.
+- **Decryption (`getDecrypted`):** Reads `[IV | ciphertext]`, validates `totalLen > 16`, decrypts using the first 16 bytes as the nonce, null-terminates, and returns an Arduino `String`.
 
----
-
-## 6. Setup, Flashing & Testing Guide
-
-### Deployment Steps
-1. Open `v1.1/MQTT/MQTT.ino` in Arduino IDE.
-2. Update `WIFI_SSID` and `WIFI_PASSWORD` for your 2.4 GHz Wi-Fi network.
-3. Upload to the ESP32 and optionally open Serial Monitor at **`115200` baud**.
-4. In **MQTTX**, connect to `mqtt://broker.emqx.io:1883`.
-5. **Subscribe** in MQTTX to `esp32/led/status`.
-6. Reset the ESP32 (or reconnect) and observe the live status messages arriving in MQTTX:
-   - `MQTT connected! Client ID: esp32_led_...`
-   - `Subscribed to topic: esp32/led`
-7. **Publish** commands to `esp32/led`:
-   - Send `ON` → MQTTX receives `Message arrived [esp32/led]: ON` and `LED turned ON`.
-   - Send `OFF` → MQTTX receives `Message arrived [esp32/led]: OFF` and `LED turned OFF`.
-   - Send `HELLO` → MQTTX receives `Message arrived [esp32/led]: HELLO` and `Unknown command. Send ON/OFF or 1/0.`.
+> **Security Scope Note:** Application-level AES-128-CTR protects credentials at rest in NVS without requiring irreversible eFuse changes (such as ESP32 Hardware Flash Encryption or Secure Boot), keeping the board reusable for development.
 
 ---
 
-## 7. Limitations & Motivation for Next Version (`v2`)
+## 5. Firmware Architecture & Execution Flow (`MQTT/MQTT.ino`)
 
-While `v1.1` solves remote observability, all major security and infrastructure limitations from `v1` remain:
-- **Public Cloud Dependency:** Relies on `broker.emqx.io` over the public internet; anyone can subscribe to `esp32/led/status` or publish to `esp32/led`.
-- **Unencrypted Transport:** Plaintext MQTT on port `1883` exposes all traffic.
-- **No Access Control:** Anonymous connections are allowed with no username/password verification.
-- **Hardcoded Secrets:** Wi-Fi credentials remain embedded in plaintext inside `MQTT.ino`.
+### Configuration Constants
 
-**Version 2 (`v2`)** addresses all four issues by migrating to a local TLS-encrypted Mosquitto broker with password authentication and AES-128-CTR encrypted NVS credential storage.
+| Constant | Value | Description |
+| :--- | :--- | :--- |
+| `MQTT_PORT` | `8883` | MQTTS TLS port |
+| `MQTT_CLIENT_ID` | `"esp32-led-subscriber"` | Fixed MQTT client identifier |
+| `MQTT_CONTROL_TOPIC` | `"led/control"` | Inbound LED command topic |
+| `MQTT_STATUS_TOPIC` | `"led/status"` | Outbound status/acknowledgment topic |
+| `LED_PIN` | `2` | GPIO 2 output for LED |
+
+### Lifecycle Flow
+1. **Boot & Credential Loading (`setup()`):**
+   - Starts Serial at `115200` baud; initializes `LED_PIN` (`OUTPUT`, `LOW`).
+   - Calls `NvsCreds::load(creds)`. If missing/empty, launches `provisionFromSerial()` to prompt for all 5 fields (echoing `[received]` / `[empty]` instead of secret values) and saves them encrypted.
+2. **Wi-Fi Connection (`setupWiFi()`):**
+   - Connects in `WIFI_STA` mode. After 30 failed ticks (~15 s), reminds the operator they can type `RESET` in Serial Monitor. Polls `checkSerialReset()` during connection attempts.
+3. **NTP Clock Sync (`syncTime()`):**
+   - Calls `configTime(0, 0, "pool.ntp.org", "time.nist.gov")` and waits up to 5 seconds (`20 × 250 ms`) for epoch time `> 1700000000`. If on an offline LAN without internet, logs `skipped (offline LAN).` and proceeds.
+4. **TLS & MQTT Setup:**
+   - Pins Root CA via `tlsClient.setCACert(CA_CERT)`.
+   - Registers broker host/port (`mqtt.setServer`) and callback (`onMqttMessage`).
+   - Calls `connectMQTT()` to authenticate with `(MQTT_CLIENT_ID, mqttUser, mqttPass)`, subscribe to `led/control`, and publish `"ESP32 connected"` to `led/status`.
+5. **Runtime Loop (`loop()`):**
+   - Continuously checks `checkSerialReset()` for runtime `RESET` commands.
+   - Auto-recovers Wi-Fi (`setupWiFi()`) and MQTT (`connectMQTT()`) if either drops.
+   - Pumps MQTT packets via `mqtt.loop()`.
+
+### Supported Payloads & Responses
+
+| Topic | Direction | Payload | Action / Output |
+| :--- | :--- | :--- | :--- |
+| `led/control` | Inbound | `ON`, `1`, `TRUE` | `GPIO 2 = HIGH`; publishes `LED turned ON` to `led/status` |
+| `led/control` | Inbound | `OFF`, `0`, `FALSE` | `GPIO 2 = LOW`; publishes `LED turned OFF` to `led/status` |
+| `led/control` | Inbound | Any other text | No GPIO change; publishes `Unknown command. Send ON/OFF or 1/0.` |
+| `led/status` | Outbound | `ESP32 connected` | Published upon successful TLS + password authentication |
+
+---
+
+## 6. Setup, Deployment & Testing Guide
+
+### Step 1: Install Broker Tools (Arch Linux)
+```bash
+sudo pacman -S mosquitto openssl
+```
+
+### Step 2: Generate TLS Certificates
+Find your laptop's LAN IP (`ip -4 addr show`), then run:
+```bash
+cd v2/mosquitto
+./generate_certs.sh <LAPTOP_LAN_IP>
+```
+*(Recommended: configure a Static DHCP Lease in your router so `<LAPTOP_LAN_IP>` never changes and breaks SAN matching.)*
+
+### Step 3: Configure Mosquitto Users & Firewall
+```bash
+cd v2/mosquitto
+mosquitto_passwd -c passwd esp32user
+chmod 600 passwd
+
+# Allow port 8883 through firewall (UFW or firewalld)
+sudo ufw allow 8883/tcp
+```
+
+### Step 4: Start Mosquitto Broker
+```bash
+cd v2/mosquitto
+mosquitto -c mosquitto.conf -v
+```
+
+### Step 5: Flash & Provision ESP32
+1. Open `v2/MQTT/MQTT.ino` in Arduino IDE (keeping `nvs_creds.h` and `ca_cert.h` in the same folder).
+2. Upload to the ESP32.
+3. Open Serial Monitor at **`115200` baud** with line ending set to **Newline**.
+4. Enter Wi-Fi SSID, Wi-Fi Password, Mosquitto Broker IP, MQTT Username, and MQTT Password when prompted.
+5. To clear and re-enter credentials at any time, send `RESET` over Serial Monitor.
+
+### Step 6: Connect MQTTX / CLI
+- **MQTTX:** `mqtts://localhost:8883` (or `<LAPTOP_LAN_IP>`), SSL/TLS **ON**, SSL Secure **ON**, Certificate **Self signed**, CA File = `v2/mosquitto/certs/ca.crt`, leave Client Cert/Key blank, enter Mosquitto Username & Password.
+- **CLI Verification:**
+  ```bash
+  # Terminal 1: Subscribe to status
+  mosquitto_sub -h localhost -p 8883 --cafile v2/mosquitto/certs/ca.crt \
+    -u esp32user -P '<PASSWORD>' -t 'led/status'
+
+  # Terminal 2: Control LED
+  mosquitto_pub -h localhost -p 8883 --cafile v2/mosquitto/certs/ca.crt \
+    -u esp32user -P '<PASSWORD>' -t 'led/control' -m 'ON'
+  ```
+
+---
+
+## 7. Limitations & Motivation for Next Version (`v2.1`)
+
+- **No Physical Hardware Health Awareness:** Even though the network layer is now encrypted and authenticated, the ESP32 still blindly drives `GPIO 2` without knowing whether the external LED is actually connected, burned out, unplugged, or shorted.
+- **Verbose Serial Output in Production:** All operational logs (IP addresses, broker host/port, topics, payloads) are always printed to USB Serial Monitor, which is useful during debugging but leaks internal network metadata in production deployments.
+
+**Version 2.1 (`v2.1`)** solves both by introducing an active 3-pin GPIO electrical integrity sensing circuit and compile-time `PRODUCTION_MODE` / Development Mode separation.
