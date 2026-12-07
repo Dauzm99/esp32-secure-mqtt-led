@@ -1,17 +1,15 @@
-# ESP32 MQTT LED Control — Version 1 (`v1`) Documentation
+# ESP32 MQTT LED Control — Version 1.1 (`v1.1`) Documentation
 
 ## 1. Overview
 
-**Version 1 (`v1`)** establishes the foundational IoT communication pipeline for remotely controlling an LED on an **ESP32** microcontroller over the internet using the **MQTT** (Message Queuing Telemetry Transport) protocol.
+**Version 1.1 (`v1.1`)** upgrades the ESP32 from a unidirectional subscriber into a **bidirectional MQTT client (both Subscriber and Publisher)**.
 
-In this baseline release, the ESP32 connects to a local 2.4 GHz Wi-Fi network, establishes a plaintext TCP connection to the public **EMQX Cloud Broker** (`broker.emqx.io`), and operates strictly as an **MQTT Subscriber**. A human operator uses a desktop MQTT client (**MQTTX**) on a laptop to publish control commands (`ON` / `OFF`) to a shared topic, which the broker routes to the ESP32 to toggle **GPIO 2**. All diagnostic feedback is output locally over USB to the Arduino **Serial Monitor**.
+In `v1`, all operational logs (connection confirmations, received commands, LED state transitions, and invalid command errors) were visible only on the local USB Serial Monitor. In `v1.1`, the ESP32 simultaneously prints every operational log to the Serial Monitor **and** publishes it over MQTT to a dedicated status topic (`esp32/led/status`). This enables remote operators using **MQTTX** to receive real-time acknowledgments and telemetry without needing a USB cable connected to the board.
 
-### Key Characteristics
-- **Broker Architecture:** Public Cloud MQTT Broker (`broker.emqx.io`, port `1883`).
-- **Communication Direction:** Unidirectional (Laptop/MQTTX → Broker → ESP32).
-- **Transport Security:** Plaintext TCP (`mqtt://`), no TLS encryption, anonymous broker authentication.
-- **Credential Storage:** Hardcoded directly in `MQTT/MQTT.ino`.
-- **Hardware Interface:** Single digital output (`GPIO 2` — ESP32 onboard LED or external LED).
+### What Changed from `v1` → `v1.1`
+- Added a dedicated publish topic: `MQTT_PUBLISH_TOPIC = "esp32/led/status"`.
+- Introduced a centralized dual-output helper function: `logMessage(const String& msg)`.
+- Routed all MQTT connection, subscription, command receipt, LED state change, and error messages through `logMessage()`.
 
 ---
 
@@ -20,7 +18,7 @@ In this baseline release, the ESP32 connects to a local 2.4 GHz Wi-Fi network, e
 ```mermaid
 flowchart LR
     subgraph Laptop["Operator Laptop"]
-        MQTTX["MQTTX Client\n(Publisher)\nMQTT 5.0"]
+        MQTTX["MQTTX Client\n(Publisher + Subscriber)"]
     end
 
     subgraph Cloud["Public Internet"]
@@ -29,137 +27,109 @@ flowchart LR
 
     subgraph Local["Local Network & Hardware"]
         Router["Wi-Fi Router\n(2.4 GHz)"]
-        ESP32["ESP32 DevKit\n(Subscriber)\nPubSubClient (MQTT 3.1.1)"]
+        ESP32["ESP32 DevKit\n(Subscriber + Publisher)\nPubSubClient"]
         LED(("LED\nGPIO 2"))
         Serial["USB Serial Monitor\n(115200 baud)"]
     end
 
-    MQTTX -- "Publish 'ON' / 'OFF'\nTopic: esp32/led" --> EMQX
-    EMQX -- "Route Message\nTopic: esp32/led" --> Router
+    MQTTX -- "Publish Commands\nTopic: esp32/led" --> EMQX
+    EMQX -- "Deliver Commands\nTopic: esp32/led" --> Router
     Router --> ESP32
+    ESP32 -- "Publish Status Logs\nTopic: esp32/led/status" --> Router
+    Router --> EMQX
+    EMQX -- "Deliver Status Logs\nTopic: esp32/led/status" --> MQTTX
     ESP32 -- "digitalWrite(HIGH/LOW)" --> LED
-    ESP32 -. "Local Logs Only" .-> Serial
+    ESP32 -. "Mirrored Local Logs" .-> Serial
 ```
-
-> **Protocol Interoperability Note:** MQTTX connects using MQTT `5.0`, whereas Arduino's `PubSubClient` library implements MQTT `3.1.1`. `broker.emqx.io` transparently bridges messages between MQTT 5.0 publishers and MQTT 3.1.1 subscribers.
 
 ---
 
 ## 3. Directory & File Structure
 
 ```text
-v1/
+v1.1/
 ├── MQTT/
-│   └── MQTT.ino            # ESP32 Arduino sketch (Wi-Fi + EMQX subscriber + GPIO 2 control)
-├── MQTT_Explanation.md     # Line-by-line walkthrough of MQTT.ino
-├── sys_architeture.png     # Visual system architecture diagram
-├── mqttx.png               # Reference screenshot of MQTTX connection settings
+│   └── MQTT.ino            # ESP32 Arduino sketch (bidirectional EMQX subscriber + publisher)
+├── CODE_EXPLANATION.md     # Line-by-line diff explanation of publisher additions
 └── DOCUMENTATION.md        # This comprehensive technical documentation
 ```
 
 ---
 
-## 4. Hardware Specification
+## 4. MQTT Topic Design & Loop Prevention
 
-| Component | Pin / Parameter | Details |
-| :--- | :--- | :--- |
-| **Microcontroller** | ESP32 DevKit | 2.4 GHz Wi-Fi Station (`WIFI_STA`) mode |
-| **LED Output** | `GPIO 2` (`LED_PIN`) | Configured as `OUTPUT`, initialized `LOW` (OFF) on boot. Maps to the built-in blue LED on most ESP32 DevKit boards; can also drive an external LED via a current-limiting resistor to `GND`. |
-| **Debug Interface** | USB UART (`Serial`) | `115200` baud |
+### Topic Map
+
+| Direction | Constant | Topic | Purpose |
+| :--- | :--- | :--- | :--- |
+| **Inbound (ESP32 Subscribes)** | `MQTT_TOPIC` | `esp32/led` | Receives control commands (`ON`, `OFF`, `1`, `0`, `TRUE`, `FALSE`) |
+| **Outbound (ESP32 Publishes)** | `MQTT_PUBLISH_TOPIC` | `esp32/led/status` | Broadcasts acknowledgments, connection events, and error logs |
+
+### Why Separate Topics Are Mandatory
+If the ESP32 published its status messages back onto `esp32/led` (the same topic it subscribes to), the broker would immediately reflect those messages back to the ESP32:
+1. ESP32 publishes `"LED turned ON"` to `esp32/led`.
+2. ESP32 receives `"LED turned ON"` in `mqtt_callback()`.
+3. `mqtt_callback()` treats it as an unrecognized command and publishes `"Unknown command. Send ON/OFF or 1/0."`.
+4. The cycle repeats indefinitely, creating a **publish-subscribe feedback storm**.
+
+Separating command input (`esp32/led`) from telemetry output (`esp32/led/status`) cleanly eliminates self-triggering loops.
 
 ---
 
-## 5. Configuration & MQTT Protocol Specification
+## 5. Firmware Design & Key Additions
 
-### Network & Broker Constants (`MQTT/MQTT.ino`)
-
-| Constant | Value | Purpose |
-| :--- | :--- | :--- |
-| `WIFI_SSID` | Hardcoded string | Target 2.4 GHz Wi-Fi network name |
-| `WIFI_PASSWORD` | Hardcoded string | Target Wi-Fi network password |
-| `MQTT_BROKER` | `"broker.emqx.io"` | Public EMQX broker hostname |
-| `MQTT_PORT` | `1883` | Standard unencrypted MQTT TCP port |
-| `MQTT_TOPIC` | `"esp32/led"` | Subscribed topic for incoming LED commands |
-| `LED_PIN` | `2` | GPIO pin driving the LED |
-| Keep-Alive | `60` seconds | Configured via `mqttClient.setKeepAlive(60)` |
-| Reconnect Interval | `4000` ms | Delay between failed broker connection retries |
-
-### Client ID Generation
-To prevent client ID collisions on the shared public broker (`broker.emqx.io`), the ESP32 derives a unique Client ID from the lower 32 bits of its hardware eFuse MAC address:
-
+### 5.1 Centralized Dual-Output Helper: `logMessage()`
 ```cpp
-String clientId = "esp32_led_" + String((uint32_t)(ESP.getEfuseMac() & 0xFFFFFFFF), HEX);
+void logMessage(const String& msg) {
+  Serial.println(msg);
+  if (mqttClient.connected()) {
+    mqttClient.publish(MQTT_PUBLISH_TOPIC, msg.c_str());
+  }
+}
 ```
+- **Pass-by-const-reference (`const String&`):** Avoids unnecessary heap allocations and string copies on the ESP32.
+- **Connection Guard (`mqttClient.connected()`):** Ensures `publish()` is only attempted when an active broker session exists, preventing silent failures or dropped packets during reconnects.
+- **C-string Conversion (`msg.c_str()`):** Adapts Arduino `String` to the `const char*` signature required by `PubSubClient::publish()`.
 
-### Supported Command Payloads (`esp32/led`)
-Incoming payloads are decoded byte-by-byte into an Arduino `String`, stripped of leading/trailing whitespace (`trim()`), and converted to uppercase (`toUpperCase()`):
+### 5.2 Outbound Status Events Published to `esp32/led/status`
 
-| Incoming Payload (case-insensitive) | GPIO Action | Serial Monitor Output |
+| Trigger Location | Published Payload | Description |
 | :--- | :--- | :--- |
-| `ON`, `1`, `TRUE` | `digitalWrite(LED_PIN, HIGH)` | `LED turned ON` |
-| `OFF`, `0`, `FALSE` | `digitalWrite(LED_PIN, LOW)` | `LED turned OFF` |
-| Any other string | No GPIO change | `Unknown command. Send ON/OFF or 1/0.` |
+| `reconnect()` (on connect) | `MQTT connected! Client ID: esp32_led_<hex>` | Announces ESP32 online presence and unique MAC-derived Client ID |
+| `reconnect()` (on subscribe) | `Subscribed to topic: esp32/led` | Confirms the ESP32 is ready to accept commands |
+| `mqtt_callback()` (on receive) | `Message arrived [esp32/led]: <CMD>` | Echoes normalized incoming command for remote auditability |
+| `mqtt_callback()` (`ON`/`1`/`TRUE`) | `LED turned ON` | Confirms `GPIO 2` driven `HIGH` |
+| `mqtt_callback()` (`OFF`/`0`/`FALSE`) | `LED turned OFF` | Confirms `GPIO 2` driven `LOW` |
+| `mqtt_callback()` (other) | `Unknown command. Send ON/OFF or 1/0.` | Reports malformed or unsupported payload |
+
+> **Note:** Early boot and Wi-Fi connection logs inside `setup_wifi()` and pre-connect retry logs inside `reconnect()` remain `Serial`-only because the MQTT session is not yet established at those stages.
 
 ---
 
-## 6. Firmware Architecture & Execution Flow
-
-### Function Breakdown
-
-1. **`setup()`**
-   - Initializes UART Serial at `115200` baud.
-   - Configures `LED_PIN` (GPIO 2) as `OUTPUT` and sets it `LOW`.
-   - Calls `setup_wifi()` to join the local Wi-Fi network.
-   - Configures `PubSubClient` with broker address/port (`setServer`), 60 s keep-alive (`setKeepAlive`), and message handler (`setCallback(mqtt_callback)`).
-
-2. **`setup_wifi()`**
-   - Switches Wi-Fi to Station mode (`WiFi.mode(WIFI_STA)`) and calls `WiFi.begin(...)`.
-   - Blocks in a `while (WiFi.status() != WL_CONNECTED)` polling loop (500 ms intervals) printing `.` until connected, then prints the assigned local IPv4 address.
-
-3. **`reconnect()`**
-   - Loops while `!mqttClient.connected()`.
-   - Verifies Wi-Fi is still connected (re-running `setup_wifi()` if dropped).
-   - Generates the MAC-derived `clientId` and attempts an anonymous `mqttClient.connect(clientId.c_str())`.
-   - On success: subscribes to `esp32/led` and logs status to Serial.
-   - On failure: prints `mqttClient.state()` error code (`rc=...`) and waits `4000` ms before retrying.
-
-4. **`mqtt_callback(char* topic, byte* payload, unsigned int length)`**
-   - Reconstructs, trims, and uppercases the incoming payload.
-   - Logs `Message arrived [esp32/led]: <PAYLOAD>` to Serial.
-   - Evaluates the command and updates `LED_PIN` accordingly.
-
-5. **`loop()`**
-   - Checks `mqttClient.connected()`; invokes `reconnect()` if disconnected.
-   - Calls `mqttClient.loop()` on every iteration to process incoming packets and maintain keep-alive pings.
-
----
-
-## 7. Setup, Flashing & Testing Guide
-
-### Prerequisites
-- **Arduino IDE** with the `esp32` board package (by Espressif Systems).
-- **Library:** `PubSubClient` by Nick O'Leary (install via Arduino Library Manager).
-- **Client Tool:** MQTTX Desktop or CLI on your laptop.
+## 6. Setup, Flashing & Testing Guide
 
 ### Deployment Steps
-1. Open `v1/MQTT/MQTT.ino` in Arduino IDE.
-2. Replace `WIFI_SSID` and `WIFI_PASSWORD` with your 2.4 GHz Wi-Fi credentials.
-3. Select your ESP32 board and serial port, click **Upload**, and open Serial Monitor at **`115200` baud**.
-4. Confirm Serial Monitor prints `WiFi connected!`, `connected!`, and `Subscribed to topic: esp32/led`.
-5. Open **MQTTX** and create a connection:
-   - **Protocol / Host / Port:** `mqtt://broker.emqx.io:1883`
-   - **SSL/TLS:** Disabled
-   - **Username / Password:** Empty
-   - **Keep Alive:** `60` s | **Auto Reconnect:** `4000` ms
-6. Publish `ON` (or `1`) to topic `esp32/led` → verify GPIO 2 LED turns **ON**.
-7. Publish `OFF` (or `0`) to topic `esp32/led` → verify GPIO 2 LED turns **OFF**.
+1. Open `v1.1/MQTT/MQTT.ino` in Arduino IDE.
+2. Update `WIFI_SSID` and `WIFI_PASSWORD` for your 2.4 GHz Wi-Fi network.
+3. Upload to the ESP32 and optionally open Serial Monitor at **`115200` baud**.
+4. In **MQTTX**, connect to `mqtt://broker.emqx.io:1883`.
+5. **Subscribe** in MQTTX to `esp32/led/status`.
+6. Reset the ESP32 (or reconnect) and observe the live status messages arriving in MQTTX:
+   - `MQTT connected! Client ID: esp32_led_...`
+   - `Subscribed to topic: esp32/led`
+7. **Publish** commands to `esp32/led`:
+   - Send `ON` → MQTTX receives `Message arrived [esp32/led]: ON` and `LED turned ON`.
+   - Send `OFF` → MQTTX receives `Message arrived [esp32/led]: OFF` and `LED turned OFF`.
+   - Send `HELLO` → MQTTX receives `Message arrived [esp32/led]: HELLO` and `Unknown command. Send ON/OFF or 1/0.`.
 
 ---
 
-## 8. Limitations & Motivation for Next Version (`v1.1`)
+## 7. Limitations & Motivation for Next Version (`v2`)
 
-- **No Remote Feedback (Blind Control):** The operator using MQTTX has no confirmation that the ESP32 actually received the command, executed it, or is even online—verification requires physically watching the LED or reading the USB Serial Monitor.
-- **Public Shared Topic:** Anyone on `broker.emqx.io` publishing to `esp32/led` can toggle the LED.
-- **No Encryption or Authentication:** Traffic travels unencrypted over the public internet on port `1883`, and Wi-Fi credentials are hardcoded in plaintext in source code.
+While `v1.1` solves remote observability, all major security and infrastructure limitations from `v1` remain:
+- **Public Cloud Dependency:** Relies on `broker.emqx.io` over the public internet; anyone can subscribe to `esp32/led/status` or publish to `esp32/led`.
+- **Unencrypted Transport:** Plaintext MQTT on port `1883` exposes all traffic.
+- **No Access Control:** Anonymous connections are allowed with no username/password verification.
+- **Hardcoded Secrets:** Wi-Fi credentials remain embedded in plaintext inside `MQTT.ino`.
 
-These limitations directly motivate **v1.1** (bidirectional MQTT publishing) and **v2** (local TLS Mosquitto broker + encrypted NVS).
+**Version 2 (`v2`)** addresses all four issues by migrating to a local TLS-encrypted Mosquitto broker with password authentication and AES-128-CTR encrypted NVS credential storage.

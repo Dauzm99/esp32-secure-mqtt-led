@@ -6,9 +6,10 @@ const char* WIFI_SSID     = "YOUR_WIFI_SSID";
 const char* WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
 
 // MQTT Broker configuration (matches system architecture & MQTTX config)
-const char* MQTT_BROKER = "broker.emqx.io";
-const int   MQTT_PORT   = 1883;
-const char* MQTT_TOPIC  = "esp32/led";
+const char* MQTT_BROKER        = "broker.emqx.io";
+const int   MQTT_PORT          = 1883;
+const char* MQTT_TOPIC         = "esp32/led";         // Subscribe topic for commands
+const char* MQTT_PUBLISH_TOPIC = "esp32/led/status";  // Publish topic for output messages
 
 // Hardware pin for the LED (GPIO 2 is the built-in LED on most ESP32 DevKit boards)
 const int LED_PIN = 2;
@@ -16,6 +17,14 @@ const int LED_PIN = 2;
 // Networking and MQTT client instances
 WiFiClient espClient;
 PubSubClient mqttClient(espClient);
+
+// Prints a message to the Serial Monitor and publishes it over MQTT if connected
+void logMessage(const String& msg) {
+  Serial.println(msg);
+  if (mqttClient.connected()) {
+    mqttClient.publish(MQTT_PUBLISH_TOPIC, msg.c_str());
+  }
+}
 
 // Connects the ESP32 to the configured WiFi network
 void setup_wifi() {
@@ -47,19 +56,16 @@ void mqtt_callback(char* topic, byte* payload, unsigned int length) {
   message.trim();
   message.toUpperCase();
 
-  Serial.print("Message arrived [");
-  Serial.print(topic);
-  Serial.print("]: ");
-  Serial.println(message);
+  logMessage("Message arrived [" + String(topic) + "]: " + message);
 
   if (message == "ON" || message == "1" || message == "TRUE") {
     digitalWrite(LED_PIN, HIGH);
-    Serial.println("LED turned ON");
+    logMessage("LED turned ON");
   } else if (message == "OFF" || message == "0" || message == "FALSE") {
     digitalWrite(LED_PIN, LOW);
-    Serial.println("LED turned OFF");
+    logMessage("LED turned OFF");
   } else {
-    Serial.println("Unknown command. Send ON/OFF or 1/0.");
+    logMessage("Unknown command. Send ON/OFF or 1/0.");
   }
 }
 
@@ -79,12 +85,10 @@ void reconnect() {
 
     if (mqttClient.connect(clientId.c_str())) {
       Serial.println("connected!");
-      Serial.print("Client ID: ");
-      Serial.println(clientId);
+      logMessage("MQTT connected! Client ID: " + clientId);
 
       mqttClient.subscribe(MQTT_TOPIC);
-      Serial.print("Subscribed to topic: ");
-      Serial.println(MQTT_TOPIC);
+      logMessage("Subscribed to topic: " + String(MQTT_TOPIC));
     } else {
       Serial.print("failed, rc=");
       Serial.print(mqttClient.state());
