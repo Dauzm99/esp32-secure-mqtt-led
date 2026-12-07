@@ -1,0 +1,8 @@
+# Keep release archives (git archive / GitHub Releases) clean:
+# include ONLY the code and needed certificate(s)/broker config.
+.gitignore export-ignore
+.gitattributes export-ignore
+*.md export-ignore
+*.png export-ignore
+*.txt export-ignore
+*.json export-ignore

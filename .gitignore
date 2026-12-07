@@ -1,0 +1,14 @@
+# Private keys, CSRs, serials, and broker password hashes
+# (Regenerate per host with: cd mosquitto && ./generate_certs.sh <LAPTOP_LAN_IP>)
+mosquitto/certs/*.key
+mosquitto/certs/*.srl
+mosquitto/certs/*.csr
+mosquitto/certs/server.crt
+mosquitto/passwd
+
+# IDE / Editor metadata and archives
+.theia/
+*.zip
+
+# Locally exported release packages
+releases/
