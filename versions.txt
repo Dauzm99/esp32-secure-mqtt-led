@@ -1,0 +1,17 @@
+	v1 
+	-MQTT Communication Device using ESP32(LED  Control)
+	-Cloud MQTT - ( EMQX)
+	v1.1
+	-The esp32 board needs to be a publisher asw ( make it so that it send a message back[not only in the Serial Monitor but in the MQTT messages asw])
+	v2
+	-Local MQTT - mosquito - (Change so that the broker is server side/laptop runs on mosquito )
+	-Wifi password would be stored in the encrypted NVS - (no more hardcoding the Wifi)
+	-Has MQTT encryption (Via TLS )
+	-Server Side TLS authentication ( Ca cert on ESP320  + Mosquite username/password on port )
+	-Mosquitto does not ask the client for auth
+	-both Client and broker communicate over an encrypted TLS 
+	-ESP is uthermticated using the mqtt user and mqtt pass
+	v2.1 	
+	-GPIO connection health detection
+	-Circuit Change(for the GPIO health)
+	-Development and production modes introduced

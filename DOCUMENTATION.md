@@ -1,22 +1,13 @@
-# ESP32 MQTT LED Control — Version 2 (`v2`) Documentation
+# ESP32 MQTT LED Control — Version 2.1 (`v2.1`) Documentation
 
 ## 1. Overview
 
-**Version 2 (`v2`)** is a major architectural and security overhaul. It removes all dependency on external public cloud brokers (`broker.emqx.io`) and eliminates hardcoded credentials from firmware source code.
+**Version 2.1 (`v2.1`)** builds directly on `v2`'s local TLS Mosquitto broker and AES-128-CTR encrypted NVS architecture, introducing three major production-grade capabilities:
 
-In `v2`, the MQTT broker is self-hosted locally on an **Arch Linux laptop** using **Eclipse Mosquitto** over **TLS 1.2+ (`MQTTS`, port `8883`)**. The architecture implements **Server-Side TLS Authentication** (the ESP32 and MQTTX verify the Mosquitto server's certificate against a pinned self-signed Root CA, while Mosquitto does **not** require client certificates) combined with **MQTT Username/Password Authentication** (`allow_anonymous false`). On the ESP32 side, Wi-Fi and MQTT credentials are entered once interactively over Serial Monitor and persisted in **AES-128-CTR encrypted Non-Volatile Storage (NVS)**.
-
-### What Changed from `v1.1` → `v2`
-- **Local Server-Side Broker:** Replaced public EMQX (`broker.emqx.io:1883`) with a local **Mosquitto** broker running on the operator's laptop on port **`8883`**.
-- **Transport Encryption (MQTTS / TLS 1.2+):** Switched from `WiFiClient` to `WiFiClientSecure` with a pinned Root CA certificate (`ca_cert.h`).
-- **Server-Side TLS Auth + Password Auth:**
-  - Server authenticates to clients via `server.crt` signed by `ca.crt` (with Subject Alternative Names for the laptop's LAN IP, `127.0.0.1`, and `localhost`).
-  - Mosquitto sets `require_certificate false` (no mutual TLS / client certificates required).
-  - Clients (ESP32 and MQTTX) authenticate to Mosquitto using hashed credentials in `mosquitto/passwd`.
-- **Encrypted NVS Storage (`nvs_creds.h`):** Eliminated hardcoded Wi-Fi/MQTT secrets; credentials are provisioned on first boot via Serial Monitor and encrypted at rest using **AES-128-CTR** keyed to the ESP32's hardware eFuse MAC.
-- **Runtime Credential Reset:** Typing `RESET` in Serial Monitor wipes NVS and restarts the ESP32 into first-time setup.
-- **NTP Time Synchronization:** Added `syncTime()` so TLS certificate validity dates can be checked (with graceful fallback on offline LANs).
-- **Updated Topic Namespace:** Migrated from `esp32/led` / `esp32/led/status` to `led/control` / `led/status` with fixed Client ID `esp32-led-subscriber`.
+1. **Active GPIO Connection & Hardware Health Detection:** Continuously verifies the physical integrity of the external LED circuit using a 3-pin electrical sensing topology (`GPIO 2`, `GPIO 18`, `GPIO 35`) and publishes confirmed health/fault states as **retained** MQTT messages on `led/integrity`.
+2. **Hardware Circuit Redesign:** Replaces the simple single-pin LED circuit with a current-limiting + low-side current-sensing + open-drain virtual ground + ADC1 pull-down sensing circuit (`R1 = 330 Ω`, `R2 = 220 Ω`, `R3 = 10 kΩ`).
+3. **Production vs. Development Build Modes (`PRODUCTION_MODE`):** Separates verbose engineering diagnostics (`PRODUCTION_MODE 0`) from hardened, minimal-exposure production operation (`PRODUCTION_MODE 1`, currently enabled by default in `MQTT/MQTT.ino`).
+4. **Hardened Provisioning, NVS Validation & Network Reliability:** Adds printable-ASCII NVS integrity checks, non-blocking Serial `RESET` across all line-ending settings, `RESTART` during setup, explicit TLS/socket timeouts, and a 512-byte MQTT buffer.
 
 ---
 
@@ -25,31 +16,33 @@ In `v2`, the MQTT broker is self-hosted locally on an **Arch Linux laptop** usin
 ```mermaid
 flowchart TD
     subgraph Laptop["Arch Linux Laptop (<LAPTOP_LAN_IP>)"]
-        MQTTX["MQTTX Client\n(Publisher / Subscriber)\nVerifies ca.crt + User/Pass"]
-        Mosquitto["Eclipse Mosquitto Broker\nPort 8883 (TLS 1.2+)\nrequire_certificate false\nallow_anonymous false (passwd)"]
+        MQTTX["MQTTX Client\n(Publisher / Subscriber)"]
+        Mosquitto["Eclipse Mosquitto Broker\nPort 8883 (TLS 1.2+)\nrequire_certificate false\nallow_anonymous false"]
         MQTTX -- "MQTTS (TLS 1.2+)\nlocalhost:8883" --> Mosquitto
     end
 
     Router["Wi-Fi Router (Local LAN)"]
 
-    subgraph ESP32["ESP32 DevKit (MQTTS Client)"]
-        NVS["Encrypted NVS ('creds')\nAES-128-CTR + HW TRNG IV\n(nvs_creds.h)"]
-        TLS["WiFiClientSecure\nPinned Root CA (ca_cert.h)\nNTP Clock Sync"]
-        MQTT["PubSubClient\nAuth: mqttUser / mqttPass"]
-        GPIO["GPIO 2 Output\n(onMqttMessage)"]
-        NVS -- "Decrypts 5 creds on boot" --> TLS
-        TLS --> MQTT
-        MQTT --> GPIO
+    subgraph ESP32["ESP32 DevKit (MQTTS Client + Integrity Monitor)"]
+        NVS["Hardened Encrypted NVS\nAES-128-CTR + ASCII Validation\n(nvs_creds.h)"]
+        TLS["WiFiClientSecure + PubSubClient\n512B Buffer | 15s Timeouts\nPinned Root CA (ca_cert.h)"]
+        Mode["Build Mode Gate\nPRODUCTION_MODE (1=Prod / 0=Dev)"]
+        Probe["4-Step GPIO Integrity Engine\nBoot + Periodic 5s millis()\n3-Count Debounce"]
+        Pins["GPIO 2 (LED Drive)\nGPIO 18 (Open-Drain VGND)\nGPIO 35 (ADC1_CH7 Sense)"]
+        NVS --> TLS
+        TLS --> Probe
+        Probe --> Pins
+        Mode -. "Controls Serial & ESP-IDF Logs" .-> TLS
     end
 
-    LED(("LED\nGPIO 2"))
+    Circuit(("External LED Circuit\nR1=330Ω | LED | R2=220Ω | R3=10kΩ"))
 
-    Mosquitto -- "Encrypted TLS TCP\nled/control : ON / OFF" --> Router
+    Mosquitto -- "led/control : ON / OFF" --> Router
     Router --> TLS
-    TLS -. "Encrypted TLS TCP\nled/status : LED turned ON/OFF" .-> Router
+    TLS -. "led/status : LED turned ON/OFF\nled/integrity (retained) : OK / FAULT" .-> Router
     Router -.-> Mosquitto
     Mosquitto -.-> MQTTX
-    GPIO --> LED
+    Pins <--> Circuit
 ```
 
 ---
@@ -57,177 +50,194 @@ flowchart TD
 ## 3. Directory & File Structure
 
 ```text
-v2/
+v2.1/
 ├── MQTT/
-│   ├── MQTT.ino            # Main ESP32 sketch (MQTTS client, NVS provisioning, LED control)
-│   ├── nvs_creds.h         # AES-128-CTR encrypted NVS credential manager
-│   └── ca_cert.h           # Root CA certificate C header (auto-generated by generate_certs.sh)
+│   ├── MQTT.ino            # ESP32 MQTTS subscriber, LED controller, GPIO integrity monitor & Prod/Dev modes
+│   ├── nvs_creds.h         # Hardened AES-128-CTR encrypted NVS manager with ASCII/null-byte validation
+│   ├── ca_cert.h           # Root CA certificate header (auto-generated by generate_certs.sh)
+│   └── diagram.json        # Wokwi breadboard circuit definition for the 3-pin sensing hardware
 ├── mosquitto/
-│   ├── mosquitto.conf      # Mosquitto TLS 1.2+ & password authentication configuration
-│   ├── generate_certs.sh   # OpenSSL PKI generator (Root CA + SAN Server Cert + ca_cert.h export)
-│   ├── passwd              # Hashed Mosquitto username/password database (chmod 600)
+│   ├── mosquitto.conf      # Mosquitto TLS 1.2+ & password auth config
+│   ├── generate_certs.sh   # OpenSSL PKI & ca_cert.h generator
+│   ├── passwd              # Hashed Mosquitto credentials
 │   └── certs/              # Generated ca.crt, ca.key, server.crt, server.key
-├── sys_architerture.png    # Reference system architecture diagram
-├── README.md               # Quick-start & setup guide
-├── CODE_EXPLANATION.md     # Line-by-line walkthrough of all 5 source/config files
-├── rewritten.md            # Summary of v2 migration changes
+├── project/
+│   └── diagram.json        # Additional copy of Wokwi diagram
+├── suggested_circuit.png   # Reference circuit schematic for GPIO health sensing
+├── sys_architerture.png    # System architecture diagram
+├── GPIO.png / GPIO(1).png  # GPIO sensing reference visuals
+├── README.md               # Setup, wiring & hardware verification guide
+├── CODE_EXPLANATION.md     # Line-by-line code walkthrough
 └── DOCUMENTATION.md        # This comprehensive technical documentation
 ```
 
 ---
 
-## 4. Security Architecture Deep Dive
+## 4. Circuit Redesign for GPIO Health Detection
 
-### 4.1 Server-Side TLS & Public Key Infrastructure (PKI)
-`mosquitto/generate_certs.sh <LAPTOP_LAN_IP>` builds a complete private PKI using OpenSSL:
-1. **Root Certificate Authority (`ca.key` + `ca.crt`)**:
-   - 2048-bit RSA key, SHA-256 self-signed X.509 certificate valid for `3650` days (`10` years).
-   - Subject: `/CN=ESP32-LED-MQTT-CA` with `basicConstraints=critical,CA:TRUE` and `keyUsage=critical,keyCertSign,cRLSign`.
-2. **Server Certificate (`server.key` + `server.crt`)**:
-   - 2048-bit RSA key, signed by `ca.crt` with `basicConstraints=CA:FALSE`, `keyUsage=digitalSignature,keyEncipherment`, `extendedKeyUsage=serverAuth`.
-   - **Subject Alternative Name (SAN):** `IP:<LAPTOP_LAN_IP>,IP:127.0.0.1,DNS:localhost`.
-   - Modern TLS stacks (mbedTLS on ESP32 and OpenSSL/Node in MQTTX) validate the server's IP/hostname against the SAN extension.
-3. **Automatic Firmware Embedding (`MQTT/ca_cert.h`)**:
-   - The script writes `ca.crt` into a C raw string literal `static const char CA_CERT[]` inside `MQTT/ca_cert.h`.
-   - On boot, `tlsClient.setCACert(CA_CERT)` pins this Root CA so the ESP32 rejects any untrusted or MITM broker.
-4. **Verification & Permissions**:
-   - Runs `openssl verify -CAfile certs/ca.crt certs/server.crt`.
-   - Sets `chmod 600` on `ca.key` and `server.key`.
+### 4.1 Schematic & Topology
+To detect open circuits, disconnected pins, virtual-ground disconnects, short circuits, and pull-down faults without adding an external current-sense IC, `v2.1` introduces a **controllable open-drain virtual ground (`GPIO 18`)** and an **ADC1 voltage sense node (`GPIO 35`)** at the LED cathode (`Node S`):
 
-### 4.2 Mosquitto Broker Configuration (`mosquitto/mosquitto.conf`)
-```conf
-listener 8883
-cafile certs/ca.crt
-certfile certs/server.crt
-keyfile certs/server.key
-tls_version tlsv1.2
-require_certificate false
-
-allow_anonymous false
-password_file passwd
-
-log_type all
+```text
+ESP32                                         External LED Circuit
+┌──────────────────────────┐
+│ GPIO 2  (LED Output)     ├────[ R1: 330 Ω ]────|>|────┐
+│                          │                     LED    │
+│ GPIO 18 (Open-Drain      ├────[ R2: 220 Ω ]───────────┼── (Node S)
+│          Virtual GND)    │  (isolated from GND)       │
+│                          │                            │
+│ GPIO 35 (ADC1 Input)     ├───┬────(sensing jumper)────┘
+│                          │   │
+│                          │ [ R3: 10 kΩ ]  (on ESP32 side of jumper)
+│                          │   │
+│ GND     (Physical GND)   ├───┴─── Physical GND
+└──────────────────────────┘
 ```
-- **Why `require_certificate false`?** Enforces **server-side TLS authentication** (1-way TLS). Both client and broker communicate over an encrypted TLS tunnel, the client verifies the broker's identity, and the broker authenticates the client at the MQTT layer via username and password rather than client X.509 certificates.
-- **Why `allow_anonymous false`?** Rejects any MQTT `CONNECT` packet lacking valid credentials matching `mosquitto/passwd`.
 
-### 4.3 Encrypted NVS Credential Storage (`MQTT/nvs_creds.h`)
-All 5 runtime secrets are stored in the ESP32's Non-Volatile Storage (`Preferences` namespace `"creds"`):
+### 4.2 Critical Wiring Rules
+- **Isolate `GPIO 18` from Physical `GND`:** `GPIO 18` acts as a switchable low-side sink (`OUTPUT_OPEN_DRAIN`). Connecting it directly to physical `GND` disables the `onFloat` test and triggers `HW_VGND_STUCK_LOW`. *(Note: In `suggested_circuit.png`, the horizontal wire from `GPIO 18` crosses over the `R3` symbol without a junction dot—do **not** tie them together on a breadboard.)*
+- **Place `R3 (10 kΩ)` on the ESP32 Side of the Sensing Jumper:** Tying `R3` directly between `GPIO 35` and physical `GND` ensures that if the jumper wire from `Node S` to `GPIO 35` is unplugged, `GPIO 35` is pulled cleanly to `0 V` rather than floating.
+- **Use `ADC1` (`GPIO 35`), Never `ADC2`:** On ESP32, `ADC2` shares hardware with the Wi-Fi radio and cannot be read reliably while Wi-Fi is active. `GPIO 35` is on `ADC1_CH7` (input-only).
+- **Avoid `pinMode(SENSE_PIN, INPUT)`:** In ESP32 Arduino Core 3.x, calling `pinMode()` on an ADC pin can conflict with the peripheral manager (`periman`). The sketch configures `analogReadResolution(12)`, `analogSetAttenuation(ADC_11db)`, and primes the channel directly with `(void)analogReadMilliVolts(SENSE_PIN)`.
 
-| NVS Key | `Credentials` Field | Description |
+### 4.3 Component & Electrical Budget (Standard Red LED, 3.3 V Logic)
+
+| Component / Pin | Value / Configuration | Role & Electrical Behavior |
 | :--- | :--- | :--- |
-| `"ssid"` | `wifiSsid` | Wi-Fi network SSID |
-| `"pass"` | `wifiPass` | Wi-Fi password (optional for open networks) |
-| `"mhost"` | `mqttHost` | Laptop Mosquitto broker LAN IPv4 address |
-| `"muser"` | `mqttUser` | Mosquitto username |
-| `"mpass"` | `mqttPass` | Mosquitto password |
+| **`GPIO 2` (`LED_PIN`)** | `OUTPUT` | Active-`HIGH` drive (`3.3 V` ON, `0 V` OFF). |
+| **`GPIO 18` (`VGND_PIN`)** | `OUTPUT_OPEN_DRAIN` | `LOW` = sinks current through `R2`; `HIGH` = Hi-Z (releases `R2`). |
+| **`GPIO 35` (`SENSE_PIN`)** | `ADC1_CH7`, 12-bit, `ADC_11db` | Reads calibrated millivolts at `Node S` via `analogReadMilliVolts()`. |
+| **`R1` (`R1_OHMS`)** | `330 Ω` | High-side current-limiting resistor (`GPIO 2` → LED anode). |
+| **`R2` (`R2_OHMS`)** | `220 Ω` | Low-side current-sense resistor (`Node S` → `GPIO 18`). Gives `I_LED ≈ V_onSink / R2`. |
+| **`R3` (`R3_OHMS`)** | `10 kΩ` | External pull-down resistor (`GPIO 35` → physical `GND`). |
+| **LED** | Standard Red (`Vf ≈ 1.8–2.1 V`) | Anode to `R1`, cathode to `Node S`. |
 
-**Cryptographic Design:**
-- **Key Derivation (`deriveDeviceKey`):** Combines a 16-byte fixed salt (`"LED_MQTT_NVS_V2!"`) with the ESP32's unique 64-bit hardware eFuse MAC (`ESP.getEfuseMac()`) via byte-wise XOR to produce a device-bound 128-bit AES key. An NVS flash dump copied to another ESP32 will not decrypt to valid credentials.
-- **Cipher & Mode (`aesCtrCrypt`):** Uses ESP-IDF's `mbedtls_aes_crypt_ctr` (**AES-128-CTR**). Because CTR is a symmetric stream mode, the same function handles both encryption and decryption.
-- **Random IV per Write (`putEncrypted`):** Generates a fresh 16-byte Initialization Vector (IV) from the ESP32 hardware True Random Number Generator (`esp_random()`), encrypts the plaintext, and stores the concatenated blob `[16-byte IV | ciphertext]` via `prefs.putBytes()`.
-- **Decryption (`getDecrypted`):** Reads `[IV | ciphertext]`, validates `totalLen > 16`, decrypts using the first 16 bytes as the nonce, null-terminates, and returns an Arduino `String`.
-
-> **Security Scope Note:** Application-level AES-128-CTR protects credentials at rest in NVS without requiring irreversible eFuse changes (such as ESP32 Hardware Flash Encryption or Secure Boot), keeping the board reusable for development.
+**Expected Operating Points:**
+- **Normal LED Current (`onSink`):** `I_LED ≈ (3.3 V - 1.9 V) / (330 Ω + 220 Ω) ≈ 2.5 mA` (safe for ESP32 GPIOs).
+- **Typical `vOnSink`:** `~480–630 mV` (well above ESP32 ADC1's ~150 mV bottom dead zone).
+- **Typical `vOnFloat` (`GPIO 18 = Hi-Z`):** `~1450–1750 mV` (current flows through `R3 = 10 kΩ`, `I ≈ 0.16 mA`, raising `Node S` voltage significantly).
+- **Short-Circuit Safety:** Even if the LED is dead-shorted, `I_max = 3.3 V / 550 Ω = 6.0 mA`, protecting both `GPIO 2` and `GPIO 18`.
 
 ---
 
-## 5. Firmware Architecture & Execution Flow (`MQTT/MQTT.ino`)
+## 5. GPIO Hardware Integrity Detection Engine
 
-### Configuration Constants
+### 5.1 The 4-Step Non-Invasive Electrical Probe (`measureHardwareState()`)
+At boot (`3` initial checks) and every **`5000 ms`** during `loop()` (non-blocking `millis()`), the ESP32 executes a 4-state measurement sequence:
 
-| Constant | Value | Description |
+| Step | `GPIO 2` (`LED_PIN`) | `GPIO 18` (`VGND_PIN`) | Variable | What It Tests |
+| :--- | :--- | :--- | :--- | :--- |
+| **1** | `LOW` | `LOW` (sink) | `vOffSink` | Verifies `Node S` is near `0 V` when LED is OFF (detects shorts to `3.3 V` or wrong pin mapping). |
+| **2** | `HIGH` | `LOW` (sink) | `vOnSink` | Drives normal LED current through `R1 → LED → R2`; measures `I_LED × R2`. |
+| **3** | `HIGH` | `HIGH` (Hi-Z) | `vOnFloat` | Releases `R2` so current diverts through `R3 (10 kΩ)`; verifies `Node S` rises by `deltaMv = vOnFloat - vOnSink` while still showing the LED's forward voltage drop (`< 2500 mV`). |
+| **4** | `LOW` | `HIGH` (Hi-Z) | `vOffFloat` | Verifies `R3` pulls `Node S` cleanly back to `0 V` when `GPIO 18` is Hi-Z (detects disconnected `R3` / `GND`). |
+
+**Timing & Flicker Prevention:**
+- Each step waits `ADC_SETTLE_US = 300 µs` (>500× the circuit's `< 0.5 µs` RC settling time), then averages `ADC_SAMPLES = 4` readings spaced `50 µs` apart.
+- Total 4-step probe duration is **`~2.5 ms`** (active ON pulse `~0.5 ms`), immediately followed by `applyLedState()` to restore the user's commanded LED state—making the probe virtually invisible to the human eye.
+
+### 5.2 Calibration Thresholds (`MQTT/MQTT.ino`)
+
+| Constant | Default Value | Purpose |
 | :--- | :--- | :--- |
-| `MQTT_PORT` | `8883` | MQTTS TLS port |
-| `MQTT_CLIENT_ID` | `"esp32-led-subscriber"` | Fixed MQTT client identifier |
-| `MQTT_CONTROL_TOPIC` | `"led/control"` | Inbound LED command topic |
-| `MQTT_STATUS_TOPIC` | `"led/status"` | Outbound status/acknowledgment topic |
-| `LED_PIN` | `2` | GPIO 2 output for LED |
+| `THRESH_OFF_MAX_MV` | `150 mV` | Maximum allowed voltage when `GPIO 2 = LOW` |
+| `THRESH_SINK_MIN_MV` | `250 mV` | Minimum healthy `vOnSink` |
+| `THRESH_SINK_MAX_MV` | `950 mV` | Maximum healthy `vOnSink` |
+| `THRESH_FLOAT_MIN_MV` | `1000 mV` | Minimum healthy `vOnFloat` |
+| `THRESH_DELTA_MIN_MV` | `250 mV` | Minimum voltage rise (`vOnFloat - vOnSink`) when `GPIO 18` releases |
+| `THRESH_SHORT_FLOAT_MV` | `2500 mV` | `vOnFloat` above this indicates missing LED forward drop (suspected short) |
 
-### Lifecycle Flow
-1. **Boot & Credential Loading (`setup()`):**
-   - Starts Serial at `115200` baud; initializes `LED_PIN` (`OUTPUT`, `LOW`).
-   - Calls `NvsCreds::load(creds)`. If missing/empty, launches `provisionFromSerial()` to prompt for all 5 fields (echoing `[received]` / `[empty]` instead of secret values) and saves them encrypted.
-2. **Wi-Fi Connection (`setupWiFi()`):**
-   - Connects in `WIFI_STA` mode. After 30 failed ticks (~15 s), reminds the operator they can type `RESET` in Serial Monitor. Polls `checkSerialReset()` during connection attempts.
-3. **NTP Clock Sync (`syncTime()`):**
-   - Calls `configTime(0, 0, "pool.ntp.org", "time.nist.gov")` and waits up to 5 seconds (`20 × 250 ms`) for epoch time `> 1700000000`. If on an offline LAN without internet, logs `skipped (offline LAN).` and proceeds.
-4. **TLS & MQTT Setup:**
-   - Pins Root CA via `tlsClient.setCACert(CA_CERT)`.
-   - Registers broker host/port (`mqtt.setServer`) and callback (`onMqttMessage`).
-   - Calls `connectMQTT()` to authenticate with `(MQTT_CLIENT_ID, mqttUser, mqttPass)`, subscribe to `led/control`, and publish `"ESP32 connected"` to `led/status`.
-5. **Runtime Loop (`loop()`):**
-   - Continuously checks `checkSerialReset()` for runtime `RESET` commands.
-   - Auto-recovers Wi-Fi (`setupWiFi()`) and MQTT (`connectMQTT()`) if either drops.
-   - Pumps MQTT packets via `mqtt.loop()`.
+### 5.3 Fault Classification Decision Table & Retained MQTT Payloads (`led/integrity`)
 
-### Supported Payloads & Responses
+Rules are evaluated in strict top-to-bottom priority order inside `measureHardwareState()`:
 
-| Topic | Direction | Payload | Action / Output |
-| :--- | :--- | :--- | :--- |
-| `led/control` | Inbound | `ON`, `1`, `TRUE` | `GPIO 2 = HIGH`; publishes `LED turned ON` to `led/status` |
-| `led/control` | Inbound | `OFF`, `0`, `FALSE` | `GPIO 2 = LOW`; publishes `LED turned OFF` to `led/status` |
-| `led/control` | Inbound | Any other text | No GPIO change; publishes `Unknown command. Send ON/OFF or 1/0.` |
-| `led/status` | Outbound | `ESP32 connected` | Published upon successful TLS + password authentication |
+| Priority | Condition (mV) | `HardwareState` Enum | Retained Payload Published to `led/integrity` |
+| :---: | :--- | :--- | :--- |
+| 1 | `vOffSink >= 150` | `HW_UNEXPECTED_VOLTAGE` | `FAULT: unexpected voltage when LOW (suspected: incorrect GPIO mapping or short to 3.3V on GPIO 2/35)` |
+| 2 | `vOffFloat >= 150` | `HW_SUSPECTED_GND` | `FAULT: suspected GND or pull-down fault (suspected: GND or R3 disconnected, or floating Node S)` |
+| 3 | `vOnFloat >= 2500` | `HW_SUSPECTED_SHORT` | `FAULT: suspected short circuit (suspected: LED, R1, or R2 shorted, or incorrect GPIO mapping)` |
+| 4 | `vOnSink < 250 && vOnFloat < 250` | `HW_OPEN_CIRCUIT` | `FAULT: open circuit or LED removed (suspected: GPIO 2, GPIO 35, R1, LED, or Node S short to GND)` |
+| 5 | `vOnSink < 250 && vOnFloat >= 1000` | `HW_SUSPECTED_SHORT` | `FAULT: suspected short circuit (suspected: LED, R1, or R2 shorted, or incorrect GPIO mapping)` |
+| 6 | `vOnSink > 950 && deltaMv < 250` | `HW_VGND_OPEN` | `FAULT: virtual GND open (suspected: GPIO 18 or R2 disconnected)` |
+| 7 | `vOnSink > 950 && deltaMv >= 250` | `HW_SUSPECTED_SHORT` | `FAULT: suspected short circuit (suspected: LED, R1, or R2 shorted, or incorrect GPIO mapping)` |
+| 8 | `250 <= vOnSink <= 950 && (vOnFloat < 1000 || deltaMv < 250)` | `HW_VGND_STUCK_LOW` | `FAULT: virtual GND stuck low (suspected: GPIO 18 or Node S shorted to GND, or incorrect GPIO mapping)` |
+| 9 | `250 <= vOnSink <= 950 && vOnFloat >= 1000 && deltaMv >= 250` | `HW_OK` | `OK: GPIO connections healthy` |
+| 10 | Fallback (none of above) | `HW_UNEXPECTED_RESPONSE` | `FAULT: unexpected electrical response (suspected: resistor/LED mismatch or incorrect GPIO mapping)` |
 
----
+### 5.4 Debouncing, Retained Publishing & Retry Throttling
+- **3-Sample Confirmation (`CONFIRM_COUNT = 3`):** `updateHardwareIntegrity()` requires `3` consecutive identical classifications (~`15 s` at runtime) before transitioning `confirmedHwState` and setting `integrityPublishPending = true`. This eliminates transient glitches or wire-bounce false alarms.
+- **Retained MQTT Messages:** `tryPublishIntegrity()` publishes with `retain = true` (`mqtt.publish(MQTT_INTEGRITY_TOPIC, msg, true)`), so any dashboard/MQTTX client subscribing later immediately receives the last known hardware health state.
+- **Reconnect Sync & Throttling:** On every MQTT reconnect (`connectMQTT()`), the confirmed state is automatically marked pending and republished. Failed publishes retry no faster than every `5000 ms` (`PUBLISH_RETRY_INTERVAL_MS`).
 
-## 6. Setup, Deployment & Testing Guide
-
-### Step 1: Install Broker Tools (Arch Linux)
-```bash
-sudo pacman -S mosquitto openssl
-```
-
-### Step 2: Generate TLS Certificates
-Find your laptop's LAN IP (`ip -4 addr show`), then run:
-```bash
-cd v2/mosquitto
-./generate_certs.sh <LAPTOP_LAN_IP>
-```
-*(Recommended: configure a Static DHCP Lease in your router so `<LAPTOP_LAN_IP>` never changes and breaks SAN matching.)*
-
-### Step 3: Configure Mosquitto Users & Firewall
-```bash
-cd v2/mosquitto
-mosquitto_passwd -c passwd esp32user
-chmod 600 passwd
-
-# Allow port 8883 through firewall (UFW or firewalld)
-sudo ufw allow 8883/tcp
-```
-
-### Step 4: Start Mosquitto Broker
-```bash
-cd v2/mosquitto
-mosquitto -c mosquitto.conf -v
-```
-
-### Step 5: Flash & Provision ESP32
-1. Open `v2/MQTT/MQTT.ino` in Arduino IDE (keeping `nvs_creds.h` and `ca_cert.h` in the same folder).
-2. Upload to the ESP32.
-3. Open Serial Monitor at **`115200` baud** with line ending set to **Newline**.
-4. Enter Wi-Fi SSID, Wi-Fi Password, Mosquitto Broker IP, MQTT Username, and MQTT Password when prompted.
-5. To clear and re-enter credentials at any time, send `RESET` over Serial Monitor.
-
-### Step 6: Connect MQTTX / CLI
-- **MQTTX:** `mqtts://localhost:8883` (or `<LAPTOP_LAN_IP>`), SSL/TLS **ON**, SSL Secure **ON**, Certificate **Self signed**, CA File = `v2/mosquitto/certs/ca.crt`, leave Client Cert/Key blank, enter Mosquitto Username & Password.
-- **CLI Verification:**
-  ```bash
-  # Terminal 1: Subscribe to status
-  mosquitto_sub -h localhost -p 8883 --cafile v2/mosquitto/certs/ca.crt \
-    -u esp32user -P '<PASSWORD>' -t 'led/status'
-
-  # Terminal 2: Control LED
-  mosquitto_pub -h localhost -p 8883 --cafile v2/mosquitto/certs/ca.crt \
-    -u esp32user -P '<PASSWORD>' -t 'led/control' -m 'ON'
-  ```
+### 5.5 Known Physical Limitations
+- **Electrically Indistinguishable Open Faults:** Unplugging `GPIO 2`, unplugging `GPIO 35`, opening `R1`, removing/reversing the LED, or shorting `Node S` to `GND` all yield `~0 V` on `GPIO 35`, so they are grouped under `HW_OPEN_CIRCUIT` with suspected causes listed.
+- **Single Sense Node:** Simultaneous multi-pin disconnections report the electrically dominant fault rather than enumerating each pin.
+- **Non-Guaranteed `GND`/`R3` Detection:** Breadboard leakage and parasitic capacitance vary; elevated `vOffFloat` is therefore reported as a *suspected* pull-down/GND fault.
+- **Recalibration for Different LEDs/Resistors:** Blue/white LEDs (`Vf ≈ 2.8–3.2 V`) or different `R1`/`R2`/`R3` values require inspecting `HW probe (mV)` logs in Development Mode and adjusting `THRESH_*_MV`.
 
 ---
 
-## 7. Limitations & Motivation for Next Version (`v2.1`)
+## 6. Development Mode vs. Production Mode (`PRODUCTION_MODE`)
 
-- **No Physical Hardware Health Awareness:** Even though the network layer is now encrypted and authenticated, the ESP32 still blindly drives `GPIO 2` without knowing whether the external LED is actually connected, burned out, unplugged, or shorted.
-- **Verbose Serial Output in Production:** All operational logs (IP addresses, broker host/port, topics, payloads) are always printed to USB Serial Monitor, which is useful during debugging but leaks internal network metadata in production deployments.
+Controlled at the top of `v2.1/MQTT/MQTT.ino` via preprocessor macro:
 
-**Version 2.1 (`v2.1`)** solves both by introducing an active 3-pin GPIO electrical integrity sensing circuit and compile-time `PRODUCTION_MODE` / Development Mode separation.
+```cpp
+#ifndef PRODUCTION_MODE
+#define PRODUCTION_MODE 1   // 1 = Production (minimal Serial), 0 = Development (full debug logs)
+#endif
+```
+
+| Aspect | Development Mode (`PRODUCTION_MODE 0`) | Production Mode (`PRODUCTION_MODE 1`) |
+| :--- | :--- | :--- |
+| **ESP-IDF Internal Logs** | Default verbosity | Suppressed via `esp_log_level_set("*", ESP_LOG_NONE)` |
+| **`DEV_PRINT*` Macros** | Expand to `Serial.print/println/printf` | Compiled out to no-ops (`do {} while (0)`) |
+| **Serial Startup & Network Logs** | Full Wi-Fi progress, ESP32 IP, NTP status, Mosquitto IP/port, `tlsClient.lastError()` mbedTLS strings | Suppressed. Prints only `Online.` on connect, or `Offline. Type RESET to reconfigure.` after repeated failures (60 Wi-Fi ticks or 5 MQTT failures) |
+| **MQTT Payload & ADC Telemetry** | Prints every incoming command and every `HW probe (mV) offSink=... onSink=... onFloat=... offFloat=... delta=... I~=...mA` | Suppressed from Serial Monitor |
+| **Credential Exposure** | **Never** prints Wi-Fi SSID/password or MQTT username/password | **Never** prints Wi-Fi SSID/password or MQTT username/password |
+| **First-Boot Provisioning & `RESET`** | Fully active | Fully active |
+| **Encrypted MQTT Publishing** | Publishes to `led/status` and `led/integrity` | Publishes to `led/status` and `led/integrity` identically |
+
+---
+
+## 7. Reliability & Security Hardening Over `v2`
+
+1. **Hardened `nvs_creds.h`:**
+   - Adds `isPrintableAscii()` validation on all 5 decrypted fields and checks `memchr(plain, '\0', dataLen) == nullptr` to reject corrupted/garbage NVS entries.
+   - Uses `prefs.isKey(keyName)` before reading/removing keys and opens NVS read-write (`false`) in `load()` so first boot does not emit noisy ESP-IDF `NVS NOT_FOUND` logs.
+   - `NvsCreds::save()` returns `bool`, allowing `provisionFromSerial()` to detect and retry failed writes.
+2. **Robust Serial Provisioning & `RESET`:**
+   - `drainSerialInput()` clears stray CP2102/USB-bridge boot bytes.
+   - `provisionFromSerial()` waits for Enter (or `START`) with periodic 4 s reminders, supports typing `RESTART` at any of the `[1/5]`–`[5/5]` prompts, rejects spaces in Broker IP and MQTT Username, and properly swallows CRLF/LFCR pairs in `readLineBlocking()`.
+   - `checkSerialReset()` is completely non-blocking and works regardless of Serial Monitor line-ending setting (Newline, CR, Both, or even No line ending via a 400 ms inactivity fallback).
+3. **Network & TLS Hardening:**
+   - Increased `PubSubClient` packet buffer to `512` bytes (`MQTT_BUFFER_SIZE = 512`) so longer `led/integrity` fault messages never truncate or fail to publish.
+   - Explicit timeouts: `TLS_HANDSHAKE_TIMEOUT_S = 15` and `MQTT_SOCKET_TIMEOUT_S = 15`.
+   - Calls `tlsClient.stop()` before each reconnect attempt to cleanly release stale sockets.
+   - Configures `WiFi.persistent(false)` and `WiFi.setAutoReconnect(true)` to avoid wearing flash with redundant Wi-Fi SDK writes.
+
+---
+
+## 8. Setup, Calibration & Verification Checklist
+
+1. **Broker & PKI Setup (same as `v2`):**
+   ```bash
+   cd v2.1/mosquitto
+   ./generate_certs.sh <LAPTOP_LAN_IP>
+   mosquitto_passwd -c passwd esp32user && chmod 600 passwd
+   mosquitto -c mosquitto.conf -v
+   ```
+   *(Ensure MQTTX imports `v2.1/mosquitto/certs/ca.crt` specifically, as each `generate_certs.sh` run generates a new Root CA.)*
+2. **Wire the Sensing Circuit (power disconnected):**
+   - `GPIO 2` → `R1 (330 Ω)` → Red LED Anode → LED Cathode (`Node S`).
+   - `Node S` → `R2 (220 Ω)` → `GPIO 18` (do **not** connect to physical `GND`).
+   - `Node S` → sensing jumper → `GPIO 35`, with `R3 (10 kΩ)` from `GPIO 35` to physical `GND` on the ESP32 side.
+3. **Calibrate in Development Mode (`#define PRODUCTION_MODE 0`):**
+   - Upload `v2.1/MQTT/MQTT.ino`, provision credentials via Serial Monitor (`115200` baud, `Newline`), and subscribe to `led/#` in MQTTX or `mosquitto_sub`.
+   - Verify `HW probe (mV)` prints healthy values (`offSink < 150`, `onSink ~480–630`, `onFloat ~1450–1750`, `offFloat < 150`) and `led/integrity` receives retained `OK: GPIO connections healthy`.
+4. **Verify LED Control & Reversible Fault Injection (~15 s per transition):**
+   - Send `ON` / `OFF` to `led/control` → verify LED state holds steady across periodic 5 s probes.
+   - Unplug LED or `GPIO 2` or `GPIO 35` jumper → verify `FAULT: open circuit or LED removed (...)` → reconnect → `OK: GPIO connections healthy`.
+   - Unplug `GPIO 18` or `R2` → verify `FAULT: virtual GND open (...)` → reconnect → `OK`.
+   - Briefly jumper across LED anode-cathode (`~6 mA` safe) → verify `FAULT: suspected short circuit (...)` → remove jumper → `OK`.
+5. **Deploy in Production Mode (`#define PRODUCTION_MODE 1`):**
+   - Set `#define PRODUCTION_MODE 1`, re-upload, reset ESP32, and confirm Serial Monitor prints **only** `Online.` while `led/control`, `led/status`, and `led/integrity` continue operating over encrypted MQTTS.

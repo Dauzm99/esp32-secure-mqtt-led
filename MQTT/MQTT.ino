@@ -2,111 +2,486 @@
 #include <WiFiClientSecure.h>
 #include <PubSubClient.h>
 #include <time.h>
+#include <esp_log.h>
 #include "nvs_creds.h"
 #include "ca_cert.h"
 
-// MQTT over TLS (MQTTS) configuration — connects to Mosquitto on your laptop
-constexpr uint16_t MQTT_PORT             = 8883;
-constexpr const char* MQTT_CLIENT_ID     = "esp32-led-subscriber";
-constexpr const char* MQTT_CONTROL_TOPIC = "led/control";  // Subscribe topic for LED commands
-constexpr const char* MQTT_STATUS_TOPIC  = "led/status";   // Publish topic for status messages
+// Build mode: 1 = Production (minimal Serial output), 0 = Development (full debug logs)
+#ifndef PRODUCTION_MODE
+#define PRODUCTION_MODE 1
+#endif
 
-// Hardware pin for the LED (GPIO 2 is the built-in LED on most ESP32 DevKit boards)
-constexpr int LED_PIN = 2;
+#if PRODUCTION_MODE
+#define DEV_PRINT(x)    do {} while (0)
+#define DEV_PRINTLN(x)  do {} while (0)
+#define DEV_PRINTF(...) do {} while (0)
+#else
+#define DEV_PRINT(x)    Serial.print(x)
+#define DEV_PRINTLN(x)  Serial.println(x)
+#define DEV_PRINTF(...) Serial.printf(__VA_ARGS__)
+#endif
+
+// MQTT over TLS (MQTTS) configuration — connects to Mosquitto on your laptop
+constexpr uint16_t MQTT_PORT               = 8883;
+constexpr uint16_t MQTT_BUFFER_SIZE        = 512;
+constexpr uint16_t MQTT_SOCKET_TIMEOUT_S   = 15;
+constexpr uint16_t TLS_HANDSHAKE_TIMEOUT_S = 15;
+constexpr const char* MQTT_CLIENT_ID       = "esp32-led-subscriber";
+constexpr const char* MQTT_CONTROL_TOPIC   = "led/control";    // Subscribe topic for LED commands
+constexpr const char* MQTT_STATUS_TOPIC    = "led/status";     // Publish topic for LED/connection status
+constexpr const char* MQTT_INTEGRITY_TOPIC = "led/integrity";  // Retained topic for hardware integrity state
+
+// Hardware pin assignments
+constexpr int LED_PIN   = 2;   // LED control output (active HIGH)
+constexpr int VGND_PIN  = 18;  // Open-drain controllable virtual GND (LOW = sink, HIGH = Hi-Z)
+constexpr int SENSE_PIN = 35;  // ADC1_CH7 input for voltage measurement and indirect current sensing
+
+// Configurable external resistor values (starting defaults for a standard red LED)
+constexpr float R1_OHMS = 330.0f;    // Current-limiting resistor (GPIO 2 -> LED anode)
+constexpr float R2_OHMS = 220.0f;    // Current-sensing resistor (Node S -> GPIO 18)
+constexpr float R3_OHMS = 10000.0f;  // External pull-down resistor (GPIO 35 -> GND)
+
+// ADC sampling, settling, and scheduling settings (total 4-step probe is ~2.5 ms; ON pulse ~0.5 ms)
+constexpr int ADC_SAMPLES                           = 4;     // Samples averaged per measurement step
+constexpr unsigned int ADC_SETTLE_US                = 300;   // Settling delay after switching GPIO states (0.3 ms)
+constexpr unsigned int ADC_SAMPLE_DELAY_US          = 50;    // Delay between consecutive ADC samples (50 us)
+constexpr int CONFIRM_COUNT                         = 3;     // Consecutive matching checks to confirm state change
+constexpr unsigned long INTEGRITY_CHECK_INTERVAL_MS = 5000;  // Periodic runtime hardware check interval
+constexpr unsigned long PUBLISH_RETRY_INTERVAL_MS   = 5000;  // Minimum wait before retrying a failed MQTT publish
+
+// Configurable voltage thresholds in mV (starting calibration for R1=330, R2=220, R3=10k, red LED)
+constexpr int THRESH_OFF_MAX_MV     = 150;   // Max expected voltage when GPIO 2 = LOW
+constexpr int THRESH_SINK_MIN_MV    = 250;   // Min expected Node S voltage during ON + sink (~480-630 mV typical)
+constexpr int THRESH_SINK_MAX_MV    = 950;   // Max expected Node S voltage during ON + sink
+constexpr int THRESH_FLOAT_MIN_MV   = 1000;  // Min expected Node S voltage during ON + Hi-Z (~1450-1750 mV typical)
+constexpr int THRESH_DELTA_MIN_MV   = 250;   // Min voltage rise when GPIO 18 switches from LOW to Hi-Z
+constexpr int THRESH_SHORT_FLOAT_MV = 2500;  // Float voltage above this indicates missing LED drop (suspected short)
+
+enum HardwareState {
+  HW_UNKNOWN,
+  HW_OK,
+  HW_OPEN_CIRCUIT,
+  HW_VGND_OPEN,
+  HW_SUSPECTED_SHORT,
+  HW_VGND_STUCK_LOW,
+  HW_UNEXPECTED_VOLTAGE,
+  HW_SUSPECTED_GND,
+  HW_UNEXPECTED_RESPONSE
+};
 
 Credentials creds;
 WiFiClientSecure tlsClient;
 PubSubClient mqtt(tlsClient);
 
-// Checks if the user typed RESET in Serial Monitor to wipe NVS and restart
-void checkSerialReset() {
-  if (!Serial.available()) {
-    return;
-  }
-  String cmd = Serial.readStringUntil('\n');
-  cmd.trim();
-  if (cmd.equalsIgnoreCase("RESET")) {
-    Serial.println("Clearing NVS credentials and restarting...");
-    NvsCreds::clear();
-    delay(500);
-    ESP.restart();
+bool ledCommandedOn = false;
+
+HardwareState confirmedHwState = HW_UNKNOWN;
+HardwareState pendingHwState   = HW_UNKNOWN;
+int pendingHwCount             = 0;
+bool integrityPublishPending   = false;
+unsigned long lastCheckMs      = 0;
+unsigned long lastPublishTryMs = 0;
+
+// Restores GPIO 2 and GPIO 18 to the user's commanded LED state
+void applyLedState() {
+  digitalWrite(VGND_PIN, LOW);
+  digitalWrite(LED_PIN, ledCommandedOn ? HIGH : LOW);
+}
+
+// Returns the MQTT payload string for a confirmed hardware integrity state
+const char* hardwareStateMessage(HardwareState state) {
+  switch (state) {
+    case HW_OK:
+      return "OK: GPIO connections healthy";
+    case HW_OPEN_CIRCUIT:
+      return "FAULT: open circuit or LED removed (suspected: GPIO 2, GPIO 35, R1, LED, or Node S short to GND)";
+    case HW_VGND_OPEN:
+      return "FAULT: virtual GND open (suspected: GPIO 18 or R2 disconnected)";
+    case HW_SUSPECTED_SHORT:
+      return "FAULT: suspected short circuit (suspected: LED, R1, or R2 shorted, or incorrect GPIO mapping)";
+    case HW_VGND_STUCK_LOW:
+      return "FAULT: virtual GND stuck low (suspected: GPIO 18 or Node S shorted to GND, or incorrect GPIO mapping)";
+    case HW_UNEXPECTED_VOLTAGE:
+      return "FAULT: unexpected voltage when LOW (suspected: incorrect GPIO mapping or short to 3.3V on GPIO 2/35)";
+    case HW_SUSPECTED_GND:
+      return "FAULT: suspected GND or pull-down fault (suspected: GND or R3 disconnected, or floating Node S)";
+    case HW_UNEXPECTED_RESPONSE:
+      return "FAULT: unexpected electrical response (suspected: resistor/LED mismatch or incorrect GPIO mapping)";
+    default:
+      return "UNKNOWN: hardware check pending";
   }
 }
 
-// Reads a single line from the Serial Monitor (set line ending to Newline)
-String readSerialLine(const char* prompt, bool allowEmpty = false) {
+// Averages ADC_SAMPLES calibrated millivolt readings on GPIO 35
+int readSenseMilliVolts() {
+  long sumMv = 0;
+  for (int i = 0; i < ADC_SAMPLES; i++) {
+    sumMv += analogReadMilliVolts(SENSE_PIN);
+    delayMicroseconds(ADC_SAMPLE_DELAY_US);
+  }
+  return static_cast<int>(sumMv / ADC_SAMPLES);
+}
+
+// Drives GPIO 2 and GPIO 18 to a test state, waits for settling, and reads GPIO 35
+int probeStateMilliVolts(uint8_t ledLevel, uint8_t vgndLevel) {
+  digitalWrite(LED_PIN, ledLevel);
+  digitalWrite(VGND_PIN, vgndLevel);
+  delayMicroseconds(ADC_SETTLE_US);
+  return readSenseMilliVolts();
+}
+
+// Runs the 4-step GPIO integrity probe, restores the LED state, and classifies the result
+HardwareState measureHardwareState() {
+  int vOffSink  = probeStateMilliVolts(LOW, LOW);
+  int vOnSink   = probeStateMilliVolts(HIGH, LOW);
+  int vOnFloat  = probeStateMilliVolts(HIGH, HIGH);
+  int vOffFloat = probeStateMilliVolts(LOW, HIGH);
+
+  applyLedState();
+
+  int deltaMv = vOnFloat - vOnSink;
+  DEV_PRINTF("HW probe (mV) offSink=%d onSink=%d onFloat=%d offFloat=%d delta=%d I~=%.2fmA\n",
+             vOffSink, vOnSink, vOnFloat, vOffFloat, deltaMv,
+             static_cast<float>(vOnSink) / R2_OHMS);
+
+  if (vOffSink >= THRESH_OFF_MAX_MV) {
+    return HW_UNEXPECTED_VOLTAGE;
+  }
+  if (vOffFloat >= THRESH_OFF_MAX_MV) {
+    return HW_SUSPECTED_GND;
+  }
+  if (vOnFloat >= THRESH_SHORT_FLOAT_MV) {
+    return HW_SUSPECTED_SHORT;
+  }
+  if (vOnSink < THRESH_SINK_MIN_MV && vOnFloat < THRESH_SINK_MIN_MV) {
+    return HW_OPEN_CIRCUIT;
+  }
+  if (vOnSink < THRESH_SINK_MIN_MV && vOnFloat >= THRESH_FLOAT_MIN_MV) {
+    return HW_SUSPECTED_SHORT;
+  }
+  if (vOnSink > THRESH_SINK_MAX_MV && deltaMv < THRESH_DELTA_MIN_MV) {
+    return HW_VGND_OPEN;
+  }
+  if (vOnSink > THRESH_SINK_MAX_MV && deltaMv >= THRESH_DELTA_MIN_MV) {
+    return HW_SUSPECTED_SHORT;
+  }
+  if (vOnSink >= THRESH_SINK_MIN_MV && vOnSink <= THRESH_SINK_MAX_MV &&
+      (vOnFloat < THRESH_FLOAT_MIN_MV || deltaMv < THRESH_DELTA_MIN_MV)) {
+    return HW_VGND_STUCK_LOW;
+  }
+  if (vOnSink >= THRESH_SINK_MIN_MV && vOnSink <= THRESH_SINK_MAX_MV &&
+      vOnFloat >= THRESH_FLOAT_MIN_MV && deltaMv >= THRESH_DELTA_MIN_MV) {
+    return HW_OK;
+  }
+  return HW_UNEXPECTED_RESPONSE;
+}
+
+// Samples hardware integrity and requires CONFIRM_COUNT consecutive matches to update state
+void updateHardwareIntegrity() {
+  HardwareState measured = measureHardwareState();
+
+  if (measured == pendingHwState) {
+    if (pendingHwCount < CONFIRM_COUNT) {
+      pendingHwCount++;
+    }
+  } else {
+    pendingHwState = measured;
+    pendingHwCount = 1;
+  }
+
+  if (pendingHwCount >= CONFIRM_COUNT && confirmedHwState != pendingHwState) {
+    confirmedHwState = pendingHwState;
+    integrityPublishPending = true;
+    lastPublishTryMs = 0;
+    DEV_PRINTF("HW state confirmed: %s\n", hardwareStateMessage(confirmedHwState));
+  }
+}
+
+// Publishes the confirmed hardware integrity state (retained) with retry throttling on failure
+void tryPublishIntegrity() {
+  if (!integrityPublishPending || confirmedHwState == HW_UNKNOWN || !mqtt.connected()) {
+    return;
+  }
+
+  unsigned long now = millis();
+  if (lastPublishTryMs != 0 && (now - lastPublishTryMs < PUBLISH_RETRY_INTERVAL_MS)) {
+    return;
+  }
+  lastPublishTryMs = now;
+
+  const char* msg = hardwareStateMessage(confirmedHwState);
+  if (mqtt.publish(MQTT_INTEGRITY_TOPIC, msg, true)) {
+    integrityPublishPending = false;
+    lastPublishTryMs = 0;
+    DEV_PRINTF("Published [%s]: %s\n", MQTT_INTEGRITY_TOPIC, msg);
+  } else {
+    DEV_PRINTLN("Failed to publish integrity state; will retry.");
+  }
+}
+
+// Drains any stale bytes or boot glitches sitting in the Serial RX buffer
+void drainSerialInput() {
+  delay(50);
+  while (Serial.available()) {
+    Serial.read();
+    delay(2);
+  }
+}
+
+// Non-blocking check for RESET typed in Serial Monitor (works with NL, CR, Both, or No line ending)
+void checkSerialReset() {
+  static char cmdBuf[32];
+  static size_t cmdLen = 0;
+  static unsigned long lastRxMs = 0;
+
+  auto triggerIfReset = []() {
+    cmdBuf[cmdLen] = '\0';
+    String cmd(cmdBuf);
+    cmd.trim();
+    cmdLen = 0;
+    if (cmd.equalsIgnoreCase("RESET")) {
+      Serial.println("\nClearing NVS credentials and restarting...");
+      Serial.flush();
+      NvsCreds::clear();
+      delay(500);
+      ESP.restart();
+    }
+  };
+
+  while (Serial.available()) {
+    int raw = Serial.read();
+    if (raw < 0) {
+      break;
+    }
+    char c = static_cast<char>(raw);
+    if (c == '\r' || c == '\n') {
+      if (cmdLen > 0) {
+        triggerIfReset();
+      }
+    } else if (c >= 0x20 && c <= 0x7E) {
+      if (cmdLen < sizeof(cmdBuf) - 1) {
+        cmdBuf[cmdLen++] = c;
+      }
+      lastRxMs = millis();
+    }
+  }
+
+  // Fallback if Serial Monitor is accidentally set to "No line ending"
+  if (cmdLen > 0 && (millis() - lastRxMs >= 400)) {
+    triggerIfReset();
+  }
+}
+
+// Reads a single CR/LF/CRLF-terminated line without splitting or leaking paired line endings
+String readLineBlocking() {
+  String line;
+  line.reserve(64);
+  unsigned long lastCharMs = 0;
+  bool hintedNoLineEnding = false;
+
   while (true) {
-    Serial.print(prompt);
     while (!Serial.available()) {
+      if (line.length() > 0 && !hintedNoLineEnding && (millis() - lastCharMs >= 3000)) {
+        Serial.println("(Waiting for Enter — set Serial Monitor line ending to 'Newline' or 'Both NL & CR')");
+        Serial.flush();
+        hintedNoLineEnding = true;
+      }
       delay(10);
     }
-    String line = Serial.readStringUntil('\n');
-    line.trim();
-    Serial.println(line.length() > 0 ? "[received]" : "[empty]");
-    if (allowEmpty || line.length() > 0) {
+
+    int raw = Serial.read();
+    if (raw < 0) {
+      continue;
+    }
+    char c = static_cast<char>(raw);
+
+    if (c == '\r' || c == '\n') {
+      // Swallow the second character of a CRLF or LFCR pair so it never skips the next prompt
+      char pair = (c == '\r') ? '\n' : '\r';
+      unsigned long waitStart = millis();
+      while (millis() - waitStart < 25) {
+        if (Serial.available()) {
+          if (Serial.peek() == pair) {
+            Serial.read();
+          }
+          break;
+        }
+        delay(2);
+      }
+      line.trim();
       return line;
     }
-    Serial.println("Value cannot be empty. Please try again.");
+
+    if (c >= 0x20 && c <= 0x7E && line.length() < 128) {
+      line += c;
+      lastCharMs = millis();
+      hintedNoLineEnding = false;
+    }
+  }
+}
+
+// Prompts on its own newline (compatible with Arduino IDE 2.x Serial Monitor) without echoing secrets
+bool readSerialField(const char* prompt, String& outValue, bool allowEmpty = false, bool rejectSpaces = false) {
+  while (true) {
+    Serial.println(prompt);
+    Serial.flush();
+
+    String line = readLineBlocking();
+    if (line.equalsIgnoreCase("RESTART")) {
+      Serial.println("-> Restarting setup from step [1/5]...\n");
+      Serial.flush();
+      return false;
+    }
+
+    if (!allowEmpty && line.length() == 0) {
+      Serial.println("-> Value cannot be empty. Please try again.");
+      Serial.flush();
+      continue;
+    }
+
+    if (rejectSpaces && line.indexOf(' ') >= 0) {
+      Serial.println("-> Value cannot contain spaces. Please try again.");
+      Serial.flush();
+      continue;
+    }
+
+    outValue = line;
+    Serial.println(line.length() > 0 ? "-> [received]" : "-> [empty]");
+    Serial.flush();
+    return true;
   }
 }
 
 // Prompts for credentials on first boot and saves them encrypted in NVS
 void provisionFromSerial() {
-  Serial.println("\n=== First-Time Credential Setup (Encrypted NVS) ===");
-  Serial.println("Make sure Serial Monitor line ending is set to 'Newline'.");
+  drainSerialInput();
 
-  creds.wifiSsid = readSerialLine("WiFi SSID: ");
-  creds.wifiPass = readSerialLine("WiFi Password: ", true);
-  creds.mqttHost = readSerialLine("Mosquitto Broker IP (Laptop LAN IP): ");
-  creds.mqttUser = readSerialLine("MQTT Username: ");
-  creds.mqttPass = readSerialLine("MQTT Password: ");
+  Serial.println();
+  Serial.println("=== First-Time Credential Setup (Encrypted NVS) ===");
+  Serial.println("Set Serial Monitor to 115200 baud and 'Newline' (or 'Both NL & CR').");
+  Serial.println("Press Enter (or send START) when ready to enter credentials...");
+  Serial.flush();
 
-  NvsCreds::save(creds);
-  Serial.println("Credentials encrypted and saved to NVS!\n");
-}
-
-// Connects the ESP32 to the Wi-Fi router in Station mode
-void setupWiFi() {
-  Serial.print("Connecting to WiFi: ");
-  Serial.println(creds.wifiSsid);
-
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(creds.wifiSsid.c_str(), creds.wifiPass.c_str());
-
-  int attempts = 0;
-  while (WiFi.status() != WL_CONNECTED) {
-    delay(500);
-    Serial.print(".");
-    if (++attempts == 30) {
-      Serial.println("\nStill unable to connect. Type RESET in Serial Monitor to re-enter credentials.");
+  // Wait for an actual newline/CR (or START) while repeating the reminder every 4 s;
+  // stray non-printable CP2102 port-open bytes are discarded and cannot silence the prompt.
+  unsigned long lastRemindMs = millis();
+  unsigned long lastPrintableMs = 0;
+  bool sawPrintable = false;
+  while (true) {
+    if (Serial.available()) {
+      int raw = Serial.read();
+      if (raw == '\r' || raw == '\n') {
+        drainSerialInput();
+        break;
+      }
+      if (raw >= 0x20 && raw <= 0x7E) {
+        sawPrintable = true;
+        lastPrintableMs = millis();
+      }
+    } else {
+      unsigned long now = millis();
+      if (sawPrintable && (now - lastPrintableMs >= 1500)) {
+        // Also proceed if user typed START with "No line ending" selected
+        Serial.println("(Note: set Serial Monitor line ending to 'Newline' or 'Both NL & CR' for the prompts below.)");
+        Serial.flush();
+        drainSerialInput();
+        break;
+      }
+      if (now - lastRemindMs >= 4000) {
+        Serial.println("Waiting... Press Enter (or send START) to begin setup.");
+        Serial.flush();
+        lastRemindMs = now;
+      }
+      delay(20);
     }
-    checkSerialReset();
   }
 
-  Serial.println("\nWiFi connected!");
-  Serial.print("ESP32 IP: ");
-  Serial.println(WiFi.localIP());
+  while (true) {
+    Serial.println("\nType RESTART at any prompt to start over from [1/5].");
+    Serial.flush();
+
+    if (!readSerialField("[1/5] Enter WiFi SSID:", creds.wifiSsid, false)) continue;
+    if (!readSerialField("[2/5] Enter WiFi Password (press Enter to leave empty for open WiFi):", creds.wifiPass, true)) continue;
+    if (!readSerialField("[3/5] Enter Mosquitto Broker IP (Laptop LAN IP, e.g. 192.168.1.10):", creds.mqttHost, false, true)) continue;
+    if (!readSerialField("[4/5] Enter MQTT Username:", creds.mqttUser, false, true)) continue;
+    if (!readSerialField("[5/5] Enter MQTT Password:", creds.mqttPass, false)) continue;
+
+    if (NvsCreds::save(creds)) {
+      Serial.println("Credentials encrypted and saved to NVS!\n");
+      Serial.flush();
+      return;
+    }
+    Serial.println("Failed to save credentials to NVS. Retrying setup...\n");
+    Serial.flush();
+  }
+}
+
+// Connects the ESP32 to the Wi-Fi router in Station mode (never displays Wi-Fi SSID)
+void setupWiFi() {
+  DEV_PRINTLN("Connecting to WiFi...");
+
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.disconnect(false);
+  delay(100);
+
+  const char* pass = creds.wifiPass.length() > 0 ? creds.wifiPass.c_str() : nullptr;
+  WiFi.begin(creds.wifiSsid.c_str(), pass);
+
+  int ticks = 0;
+#if PRODUCTION_MODE
+  bool notifiedOffline = false;
+#endif
+  while (WiFi.status() != WL_CONNECTED) {
+    for (int i = 0; i < 5; i++) {
+      checkSerialReset();
+      delay(100);
+    }
+    DEV_PRINT(".");
+    ticks++;
+
+    if (ticks % 30 == 0) {
+      DEV_PRINTF("\nStill unable to connect (WiFi status=%d). Retrying... (type RESET to re-enter creds)\n",
+                 static_cast<int>(WiFi.status()));
+#if PRODUCTION_MODE
+      if (!notifiedOffline && ticks >= 60) {
+        Serial.println("Offline. Type RESET to reconfigure.");
+        Serial.flush();
+        notifiedOffline = true;
+      }
+#endif
+      WiFi.disconnect(false);
+      delay(100);
+      WiFi.begin(creds.wifiSsid.c_str(), pass);
+    }
+  }
+
+  DEV_PRINTLN("\nWiFi connected!");
+  DEV_PRINT("ESP32 IP: ");
+  DEV_PRINTLN(WiFi.localIP());
 }
 
 // Syncs UTC time via NTP so TLS certificate validity dates can be verified
 void syncTime() {
-  Serial.print("Syncing time via NTP");
+  DEV_PRINT("Syncing time via NTP");
   configTime(0, 0, "pool.ntp.org", "time.nist.gov");
 
   for (int i = 0; i < 20; i++) {
     if (time(nullptr) > 1700000000) {
-      Serial.println(" done!");
+      DEV_PRINTLN(" done!");
       return;
     }
+    checkSerialReset();
     delay(250);
-    Serial.print(".");
+    DEV_PRINT(".");
   }
-  Serial.println(" skipped (offline LAN).");
+  DEV_PRINTLN(" skipped (offline LAN).");
 }
 
-// Prints a message to Serial and publishes it to the status topic
+// Publishes a status message to led/status and logs it in Development mode
 void logStatus(const String& msg) {
-  Serial.println(msg);
+  DEV_PRINTLN(msg);
   if (mqtt.connected()) {
     mqtt.publish(MQTT_STATUS_TOPIC, msg.c_str());
   }
@@ -122,13 +497,15 @@ void onMqttMessage(char* topic, byte* payload, unsigned int length) {
   message.trim();
   message.toUpperCase();
 
-  Serial.printf("Message arrived [%s]: %s\n", topic, message.c_str());
+  DEV_PRINTF("Message arrived [%s]: %s\n", topic, message.c_str());
 
   if (message == "ON" || message == "1" || message == "TRUE") {
-    digitalWrite(LED_PIN, HIGH);
+    ledCommandedOn = true;
+    applyLedState();
     logStatus("LED turned ON");
   } else if (message == "OFF" || message == "0" || message == "FALSE") {
-    digitalWrite(LED_PIN, LOW);
+    ledCommandedOn = false;
+    applyLedState();
     logStatus("LED turned OFF");
   } else {
     logStatus("Unknown command. Send ON/OFF or 1/0.");
@@ -137,25 +514,60 @@ void onMqttMessage(char* topic, byte* payload, unsigned int length) {
 
 // Connects to the laptop's Mosquitto broker over TLS (port 8883) and subscribes
 void connectMQTT() {
+#if PRODUCTION_MODE
+  int failedAttempts = 0;
+  bool notifiedOffline = false;
+#endif
+
   while (!mqtt.connected()) {
     if (WiFi.status() != WL_CONNECTED) {
       return;
     }
 
-    Serial.printf("Connecting to Mosquitto TLS (%s:%u)... ",
-                  creds.mqttHost.c_str(), MQTT_PORT);
+    tlsClient.stop();
+
+    DEV_PRINTF("Connecting to Mosquitto TLS (%s:%u)...\n",
+               creds.mqttHost.c_str(), MQTT_PORT);
 
     bool ok = mqtt.connect(MQTT_CLIENT_ID,
                            creds.mqttUser.c_str(),
                            creds.mqttPass.c_str());
     if (ok) {
-      Serial.println("connected!");
+      DEV_PRINTLN("Mosquitto TLS connected!");
       mqtt.subscribe(MQTT_CONTROL_TOPIC);
-      Serial.printf("Subscribed to topic: %s\n", MQTT_CONTROL_TOPIC);
+      DEV_PRINTF("Subscribed to topic: %s\n", MQTT_CONTROL_TOPIC);
       logStatus("ESP32 connected");
+
+#if PRODUCTION_MODE
+      Serial.println("Online.");
+      Serial.flush();
+#endif
+
+      // Publish the confirmed hardware integrity state on boot and every reconnect
+      if (confirmedHwState != HW_UNKNOWN) {
+        integrityPublishPending = true;
+        lastPublishTryMs = 0;
+        tryPublishIntegrity();
+      }
     } else {
-      Serial.printf("failed (rc=%d). Retrying in 3s... (type RESET to re-enter creds)\n",
-                    mqtt.state());
+#if !PRODUCTION_MODE
+      char tlsErr[128] = {0};
+      int tlsCode = tlsClient.lastError(tlsErr, sizeof(tlsErr));
+      if (tlsCode != 0) {
+        DEV_PRINTF("failed (rc=%d, tls=%d: %s). Retrying in 3s... (type RESET to re-enter creds)\n",
+                   mqtt.state(), tlsCode, tlsErr);
+      } else {
+        DEV_PRINTF("failed (rc=%d). Retrying in 3s... (type RESET to re-enter creds)\n",
+                   mqtt.state());
+      }
+#else
+      failedAttempts++;
+      if (!notifiedOffline && failedAttempts >= 5) {
+        Serial.println("Offline. Type RESET to reconfigure.");
+        Serial.flush();
+        notifiedOffline = true;
+      }
+#endif
       for (int i = 0; i < 30; i++) {
         checkSerialReset();
         delay(100);
@@ -165,26 +577,48 @@ void connectMQTT() {
 }
 
 void setup() {
-  Serial.begin(115200);
-  delay(500);
+#if PRODUCTION_MODE
+  esp_log_level_set("*", ESP_LOG_NONE);
+#endif
 
+  Serial.begin(115200);
+  delay(1000);
+  Serial.flush();
+  DEV_PRINTLN("\n=== ESP32 LED Control v2.1 (Dev Mode) ===");
+  Serial.flush();
+
+  // Configure LED output, open-drain virtual GND, and ADC1 sensing input (no periman GPIO conflict)
   pinMode(LED_PIN, OUTPUT);
-  digitalWrite(LED_PIN, LOW);
+  pinMode(VGND_PIN, OUTPUT_OPEN_DRAIN);
+  analogReadResolution(12);
+  analogSetAttenuation(ADC_11db);
+  (void)analogReadMilliVolts(SENSE_PIN);
+  applyLedState();
 
   // Load encrypted credentials from NVS, or run first-time Serial setup
   if (!NvsCreds::load(creds)) {
     provisionFromSerial();
   } else {
-    Serial.println("Loaded encrypted credentials from NVS.");
-    Serial.println("Type RESET in Serial Monitor anytime to clear and re-enter them.");
+    DEV_PRINTLN("Loaded encrypted credentials from NVS.");
+    DEV_PRINTLN("Type RESET in Serial Monitor anytime to clear and re-enter them.");
   }
+
+  // Perform initial boot hardware integrity check (CONFIRM_COUNT readings)
+  for (int i = 0; i < CONFIRM_COUNT; i++) {
+    updateHardwareIntegrity();
+    delay(20);
+  }
+  lastCheckMs = millis();
 
   setupWiFi();
   syncTime();
 
   // Pin our Root CA certificate so the ESP32 verifies the Mosquitto TLS server
   tlsClient.setCACert(CA_CERT);
+  tlsClient.setHandshakeTimeout(TLS_HANDSHAKE_TIMEOUT_S);
 
+  mqtt.setBufferSize(MQTT_BUFFER_SIZE);
+  mqtt.setSocketTimeout(MQTT_SOCKET_TIMEOUT_S);
   mqtt.setServer(creds.mqttHost.c_str(), MQTT_PORT);
   mqtt.setCallback(onMqttMessage);
 
@@ -203,4 +637,13 @@ void loop() {
   }
 
   mqtt.loop();
+
+  // Non-blocking periodic hardware integrity check
+  unsigned long now = millis();
+  if (now - lastCheckMs >= INTEGRITY_CHECK_INTERVAL_MS) {
+    lastCheckMs = now;
+    updateHardwareIntegrity();
+  }
+
+  tryPublishIntegrity();
 }
