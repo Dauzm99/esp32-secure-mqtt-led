@@ -12,3 +12,6 @@ mosquitto/passwd
 
 # Locally exported release packages
 releases/
+
+# Local notes
+rewritten.md
