@@ -7,7 +7,55 @@
 
 Production-hardened ESP32 LED controller running against a **local server-side Mosquitto TLS broker (`MQTTS:8883`)** with **AES-128-CTR encrypted NVS**, **active 3-pin GPIO connection health detection** (published as retained messages on `led/integrity`), a **redesigned electrical sensing circuit**, and compile-time **Production vs. Development modes (`PRODUCTION_MODE`)**.
 
-> For complete technical specifications, see [`DOCUMENTATION.md`](DOCUMENTATION.md) and the line-by-line code walkthrough in [`CODE_EXPLANATION.md`](CODE_EXPLANATION.md).
+## Documentation Index
+
+| Document | Description |
+| :--- | :--- |
+| **[Project Overview](PROJECT_OVERVIEW.md)** | High-level project evolution (`v1` → `v2.1`), version summaries, and feature comparison matrix. |
+| **[Master Documentation](MASTER_DOCUMENTATION.md)** | End-to-end engineering documentation and milestone index across all four releases (`v1`, `v1.1`, `v2`, `v2.1`). |
+| **[`v2.1` Technical Documentation](DOCUMENTATION.md)** | Detailed architecture, electrical circuit analysis, TLS/NVS design, and integrity state machine for `v2.1`. |
+| **[Line-by-Line Code Explanation](CODE_EXPLANATION.md)** | Complete walkthrough of `MQTT.ino`, `nvs_creds.h`, `ca_cert.h`, `mosquitto.conf`, `generate_certs.sh`, and `diagram.json`. |
+
+---
+
+## Project Evolution (`v1` → `v2.1`)
+
+This repository tracks the incremental progression from a basic public-cloud MQTT subscriber (`v1`) to a locally hosted, TLS-encrypted, NVS-secured, hardware-fault-detecting IoT node (`v2.1`). Each milestone is preserved via Git tags ([`v1`](https://github.com/Dauzm99/esp32-secure-mqtt-led/tree/v1), [`v1.1`](https://github.com/Dauzm99/esp32-secure-mqtt-led/tree/v1.1), [`v2`](https://github.com/Dauzm99/esp32-secure-mqtt-led/tree/v2), [`v2.1`](https://github.com/Dauzm99/esp32-secure-mqtt-led/tree/v2.1)). See [`PROJECT_OVERVIEW.md`](PROJECT_OVERVIEW.md) and [`MASTER_DOCUMENTATION.md`](MASTER_DOCUMENTATION.md) for the standalone overview and master index.
+
+```mermaid
+flowchart LR
+    V1["v1\nCloud EMQX (1883)\nSubscriber Only\nHardcoded Creds"]
+    V11["v1.1\nCloud EMQX (1883)\nBidirectional Pub/Sub\n(esp32/led/status)"]
+    V2["v2\nLocal Mosquitto (8883 TLS)\nServer-Side CA + User/Pass\nAES-128-CTR Encrypted NVS"]
+    V21["v2.1\n3-Pin GPIO Health Circuit\nRetained led/integrity\nProd / Dev Build Modes"]
+
+    V1 --> V11 --> V2 --> V21
+```
+
+### Feature Comparison Matrix
+
+| Capability | `v1` | `v1.1` | `v2` | `v2.1` |
+| :--- | :---: | :---: | :---: | :---: |
+| **MQTT Broker** | Public EMQX (`broker.emqx.io`) | Public EMQX (`broker.emqx.io`) | Local Mosquitto (Arch Linux) | Local Mosquitto (Arch Linux) |
+| **Transport & Port** | Plain TCP (`1883`) | Plain TCP (`1883`) | TLS 1.2+ / MQTTS (`8883`) | TLS 1.2+ / MQTTS (`8883`) |
+| **Broker Verification** | None | None | Pinned Root CA (`ca_cert.h`) | Pinned Root CA (`ca_cert.h`) |
+| **Broker Authentication** | Anonymous | Anonymous | Username + Password (`passwd`) | Username + Password (`passwd`) |
+| **ESP32 MQTT Role** | Subscriber only | Subscriber + Publisher | Subscriber + Publisher | Subscriber + Publisher + Health Monitor |
+| **Subscribe / Publish Topics** | `esp32/led` / *(Serial only)* | `esp32/led` / `esp32/led/status` | `led/control` / `led/status` | `led/control` / `led/status`, `led/integrity` (retained) |
+| **Credential Storage** | Hardcoded plaintext | Hardcoded plaintext | AES-128-CTR Encrypted NVS | Hardened AES-128-CTR NVS + ASCII validation |
+| **Provisioning & `RESET`** | Edit source & reflash | Edit source & reflash | First-boot Serial + `RESET` | Hardened Serial (`START`/`RESTART`) + non-blocking `RESET` |
+| **GPIO Hardware Health Probe** | No | No | No | 3-pin sensing circuit, 4-step ~2.5 ms probe, 8 states |
+| **Production / Dev Modes** | No | No | No | Yes (`PRODUCTION_MODE 1` / `0`) |
+
+<details>
+<summary>Summary of Key Milestones (<code>v1</code> → <code>v2.1</code>)</summary>
+
+- **`v1` — Cloud MQTT Foundation:** Basic Wi-Fi Station connectivity and MQTT 3.1.1 control (`PubSubClient`) over `broker.emqx.io:1883`, MAC-derived Client ID (`esp32_led_<hex>`), `ON`/`OFF` payloads on `esp32/led` controlling `GPIO 2`, Serial Monitor logging only.
+- **`v1.1` — Bidirectional Telemetry:** Added `esp32/led/status` and a `logMessage()` helper so connection events, subscriptions, received commands, LED state changes, and errors are published over MQTT alongside Serial logging, with loop-safe topic separation.
+- **`v2` — Local TLS Broker & Encrypted NVS:** Migrated to a self-hosted Mosquitto broker (`mosquitto.conf`, `generate_certs.sh`, `passwd`) with Server-Side TLS 1.2+ (`MQTTS:8883`, pinned Root CA, username/password auth) and replaced hardcoded secrets with AES-128-CTR encrypted NVS (`nvs_creds.h`) provisioned interactively over Serial with runtime `RESET`.
+- **`v2.1` — Hardware Integrity Monitoring & Production Hardening:** Redesigned the LED circuit into a 3-pin sensing topology (`GPIO 2`, open-drain `GPIO 18`, `ADC1_CH7` `GPIO 35`), added the ~`2.5 ms` 4-step probe with 3-sample debouncing publishing retained telemetry to `led/integrity`, and introduced `PRODUCTION_MODE` (`1` = Production, `0` = Development).
+
+</details>
 
 ---
 
@@ -141,20 +189,23 @@ Configured at the top of [`MQTT/MQTT.ino`](MQTT/MQTT.ino):
 ## Project Structure
 
 ```text
-v2.1/
+.
 ├── MQTT/
-│   ├── MQTT.ino            # ESP32 MQTTS subscriber, LED controller, GPIO integrity monitor & Prod/Dev modes
-│   ├── nvs_creds.h         # Hardened AES-128-CTR encrypted NVS helper
-│   ├── ca_cert.h           # Root CA certificate header (auto-updated by generate_certs.sh)
-│   └── diagram.json        # Wokwi breadboard wiring diagram
+│   ├── MQTT.ino                # ESP32 MQTTS subscriber, LED controller, GPIO integrity monitor & Prod/Dev modes
+│   ├── nvs_creds.h             # Hardened AES-128-CTR encrypted NVS helper
+│   ├── ca_cert.h               # Root CA certificate header (auto-updated by generate_certs.sh)
+│   └── diagram.json            # Wokwi breadboard wiring diagram
 ├── mosquitto/
-│   ├── mosquitto.conf      # Mosquitto TLS broker config (port 8883 + password auth)
-│   └── generate_certs.sh   # Generates Root CA + SAN server cert and exports MQTT/ca_cert.h
-├── suggested_circuit.png   # Reference sensing circuit schematic
-├── sys_architerture.png    # System architecture diagram
-├── DOCUMENTATION.md        # Extensive technical documentation
-├── CODE_EXPLANATION.md     # Line-by-line code explanation
-└── README.md               # This guide
+│   ├── mosquitto.conf          # Mosquitto TLS broker config (port 8883 + password auth)
+│   └── generate_certs.sh       # Generates Root CA + SAN server cert and exports MQTT/ca_cert.h
+├── suggested_circuit.png       # Reference sensing circuit schematic
+├── sys_architerture.png        # System architecture diagram
+├── PROJECT_OVERVIEW.md         # High-level project evolution & version matrix
+├── MASTER_DOCUMENTATION.md     # Master engineering documentation across v1 → v2.1
+├── DOCUMENTATION.md            # Extensive v2.1 technical documentation
+├── CODE_EXPLANATION.md         # Line-by-line code explanation
+├── versions.txt                # Original version notes
+└── README.md                   # This guide
 ```
 
 ---
@@ -189,7 +240,7 @@ mosquitto -c mosquitto.conf -v
 | **Protocol / Host / Port** | `mqtts://localhost:8883` (or `<LAPTOP_LAN_IP>`) |
 | **Username / Password** | Your Mosquitto credentials |
 | **SSL/TLS & SSL Secure** | **ON** / **ON** |
-| **Certificate / CA File** | **Self signed** / `v2.1/mosquitto/certs/ca.crt` |
+| **Certificate / CA File** | **Self signed** / `mosquitto/certs/ca.crt` |
 | **Client Cert / Key** | *(leave empty)* |
 | **Publish Topic** | `led/control` (`ON` / `OFF`, `1` / `0`, `TRUE` / `FALSE`) |
 | **Subscribe Topics** | `led/status` and `led/integrity` |
@@ -214,7 +265,7 @@ mosquitto -c mosquitto.conf -v
 | :--- | :--- |
 | Serial Monitor prints only `Online.` (or `Offline. Type RESET to reconfigure.`) | Expected in `PRODUCTION_MODE 1`. Set `#define PRODUCTION_MODE 0` temporarily to view connection, TLS, and ADC debug logs. |
 | Garbled characters on boot | Confirm baud rate is **`115200`**. (ESP32 boards with a 26 MHz crystal output brief ROM boot messages at 74880 baud before `setup()` starts.) |
-| MQTTX fails to connect | Each `generate_certs.sh` run creates a new Root CA—point MQTTX's **CA File** specifically to `v2.1/mosquitto/certs/ca.crt`, leave Client Cert/Key blank, and check `v2.1/mosquitto/passwd`. |
+| MQTTX fails to connect | Each `generate_certs.sh` run creates a new Root CA—point MQTTX's **CA File** specifically to `mosquitto/certs/ca.crt`, leave Client Cert/Key blank, and check `mosquitto/passwd`. |
 | `unexpected electrical response` on a working LED | Switch to `PRODUCTION_MODE 0`, read `HW probe (mV)` values, and calibrate `THRESH_*_MV` for your LED/resistors. |
 | `failed (rc=-2, tls=...)` in Dev mode | Inspect the printed `tls=` error; check Mosquitto is running, port `8883/tcp` is open, cert SAN matches current LAN IP, and `MQTT.ino` was re-uploaded after `ca_cert.h` updated. |
 
