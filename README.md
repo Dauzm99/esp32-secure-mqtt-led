@@ -108,25 +108,9 @@ flowchart TD
 
 > **Important:** `GPIO 18` is an **open-drain virtual GND** sink and must **NOT** be connected directly to physical `GND`. Place `R3 (10 kΩ)` directly between `GPIO 35` and physical `GND` on the **ESP32 side** of the sensing jumper so unplugging the jumper pulls `GPIO 35` cleanly to `0 V`.
 
-```text
-ESP32                                         External LED Circuit
-┌──────────────────────────┐
-│ GPIO 2  (LED Output)     ├────[ R1: 330 Ω ]────|>|────┐
-│                          │                     LED    │
-│ GPIO 18 (Open-Drain      ├────[ R2: 220 Ω ]───────────┼── (Node S)
-│          Virtual GND)    │  (isolated from GND)       │
-│                          │                            │
-│ GPIO 35 (ADC1 Input)     ├───┬────(sensing jumper)────┘
-│                          │   │
-│                          │ [ R3: 10 kΩ ]  (on ESP32 side of jumper)
-│                          │   │
-│ GND     (Physical GND)   ├───┴─── Physical GND
-└──────────────────────────┘
-```
+![Wokwi Circuit Diagram](wowki_diagram.png)
 
-![Suggested Circuit Schematic](suggested_circuit.png)
-
-> **Drawing Note:** In [`suggested_circuit.png`](suggested_circuit.png), the horizontal wire from `GPIO 18` crosses over the `R3` symbol without a junction dot (no electrical connection). Follow the non-crossing diagram above on your breadboard, or open [`MQTT/diagram.json`](MQTT/diagram.json) in Wokwi.
+> **Wokwi Diagram:** You can also load [`MQTT/diagram.json`](MQTT/diagram.json) directly in [Wokwi](https://wokwi.com/) (paste its contents into `diagram.json` in a Wokwi ESP32 project) to recreate and view this exact circuit diagram interactively.
 
 ### Pin Assignments & Component Values (Standard Red LED)
 
@@ -198,7 +182,7 @@ Configured at the top of [`MQTT/MQTT.ino`](MQTT/MQTT.ino):
 ├── mosquitto/
 │   ├── mosquitto.conf          # Mosquitto TLS broker config (port 8883 + password auth)
 │   └── generate_certs.sh       # Generates Root CA + SAN server cert and exports MQTT/ca_cert.h
-├── suggested_circuit.png       # Reference sensing circuit schematic
+├── wowki_diagram.png           # Wokwi breadboard circuit diagram
 ├── sys_architerture.png        # System architecture diagram
 ├── PROJECT_OVERVIEW.md         # High-level project evolution & version matrix
 ├── MASTER_DOCUMENTATION.md     # Master engineering documentation across v1 → v2.1
