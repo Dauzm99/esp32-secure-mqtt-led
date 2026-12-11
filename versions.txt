@@ -15,3 +15,8 @@
 	-GPIO connection health detection
 	-Circuit Change(for the GPIO health)
 	-Development and production modes introduced
+	v3
+	-Full Mutual TLS (mTLS): both broker and clients authenticate via CA-signed X.509 certificates
+	-Mosquitto enforces require_certificate true, use_identity_as_username true, and per-CN topic ACLs (mosquitto/aclfile)
+	-Client certificates generated for ESP32 (CN=esp32-led-subscriber) and MQTTX (CN=mqttx-controller); MQTT passwords removed
+	-ESP32 loads CLIENT_CERT and CLIENT_KEY from gitignored MQTT/client_cert.h alongside pinned CA_CERT

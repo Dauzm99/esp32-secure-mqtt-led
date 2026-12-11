@@ -1,13 +1,13 @@
-# ESP32 MQTT LED Control — Version 2.1 (`v2.1`) Documentation
+# ESP32 MQTT LED Control — Version 3 (`v3` — Mutual TLS / mTLS) Documentation
 
 ## 1. Overview
 
-**Version 2.1 (`v2.1`)** builds directly on `v2`'s local TLS Mosquitto broker and AES-128-CTR encrypted NVS architecture, introducing three major production-grade capabilities:
+**Version 3 (`v3`)** upgrades `v2.1`'s local TLS Mosquitto broker, encrypted NVS, Production/Development modes, and active 3-pin GPIO integrity monitor to **Full Mutual TLS (mTLS)** with **per-certificate-CN least-privilege topic ACLs**:
 
-1. **Active GPIO Connection & Hardware Health Detection:** Continuously verifies the physical integrity of the external LED circuit using a 3-pin electrical sensing topology (`GPIO 2`, `GPIO 18`, `GPIO 35`) and publishes confirmed health/fault states as **retained** MQTT messages on `led/integrity`.
-2. **Hardware Circuit Redesign:** Replaces the simple single-pin LED circuit with a current-limiting + low-side current-sensing + open-drain virtual ground + ADC1 pull-down sensing circuit (`R1 = 330 Ω`, `R2 = 220 Ω`, `R3 = 10 kΩ`).
-3. **Production vs. Development Build Modes (`PRODUCTION_MODE`):** Separates verbose engineering diagnostics (`PRODUCTION_MODE 0`) from hardened, minimal-exposure production operation (`PRODUCTION_MODE 1`, currently enabled by default in `MQTT/MQTT.ino`).
-4. **Hardened Provisioning, NVS Validation & Network Reliability:** Adds printable-ASCII NVS integrity checks, non-blocking Serial `RESET` across all line-ending settings, `RESTART` during setup, explicit TLS/socket timeouts, and a 512-byte MQTT buffer.
+1. **Mutual TLS (`mTLS`) Authentication:** Mosquitto enforces `require_certificate true` and `use_identity_as_username true`, verifying every connecting client's X.509 certificate (`extendedKeyUsage=clientAuth`) against the Root CA during the TLS handshake before any MQTT packet is processed.
+2. **4-Certificate OpenSSL PKI & Least-Privilege Topic ACLs:** `mosquitto/generate_certs.sh` issues dedicated certificates for the Root CA, broker server (`serverAuth` + SAN), ESP32 node (`CN=esp32-led-subscriber`, `clientAuth`), and MQTTX/CLI operator (`CN=mqttx-controller`, `clientAuth`), while `mosquitto/aclfile` restricts each CN to its exact read/write topics.
+3. **Passwordless MQTT & Streamlined Encrypted NVS:** Eliminates shared MQTT passwords completely. The ESP32 authenticates via `CLIENT_CERT`/`CLIENT_KEY` (auto-generated into gitignored `MQTT/client_cert.h` with a `#if __has_include` compile guard), NVS provisioning simplifies to 3 network fields (`WiFi SSID`, `WiFi Password`, `Broker IP`), and legacy `v2`/`v2.1` password keys are scrubbed on save.
+4. **Full `v2.1` Hardware & Production Capabilities Preserved:** 3-pin GPIO integrity monitoring (`led/integrity`), redesigned sensing circuit (`R1 = 330 Ω`, `R2 = 220 Ω`, `R3 = 10 kΩ`), `PRODUCTION_MODE 1` / `0`, hardened Serial provisioning (`START`/`RESTART`/`RESET`), and `15 s` TLS/socket timeouts.
 
 ---
 
@@ -16,16 +16,16 @@
 ```mermaid
 flowchart TD
     subgraph Host["MQTT Broker Host (<BROKER_LAN_IP>)"]
-        MQTTX["MQTTX Client\n(Publisher / Subscriber)"]
-        Mosquitto["Eclipse Mosquitto Broker\nPort 8883 (TLS 1.2+)\nrequire_certificate false\nallow_anonymous false"]
-        MQTTX -- "MQTTS (TLS 1.2+)\nlocalhost:8883" --> Mosquitto
+        MQTTX["MQTTX Client\nmqttx.crt + mqttx.key\n(CN=mqttx-controller)"]
+        Mosquitto["Eclipse Mosquitto Broker\nPort 8883 (mTLS 1.2+)\nrequire_certificate true\nuse_identity_as_username true\nacl_file aclfile"]
+        MQTTX -- "mTLS 1.2+ (Client Cert Verified)\nlocalhost:8883" --> Mosquitto
     end
 
     Router["Wi-Fi Router (Local LAN)"]
 
-    subgraph ESP32["ESP32 DevKit (MQTTS Client + Integrity Monitor)"]
-        NVS["Hardened Encrypted NVS\nAES-128-CTR + ASCII Validation\n(nvs_creds.h)"]
-        TLS["WiFiClientSecure + PubSubClient\n512B Buffer | 15s Timeouts\nPinned Root CA (ca_cert.h)"]
+    subgraph ESP32["ESP32 DevKit (mTLS Client + Integrity Monitor)"]
+        NVS["Hardened Encrypted NVS\nWi-Fi + Broker IP (AES-128-CTR)\n(nvs_creds.h)"]
+        TLS["WiFiClientSecure + PubSubClient\n512B Buffer | 15s Timeouts\nCA_CERT + CLIENT_CERT + CLIENT_KEY\n(CN=esp32-led-subscriber)"]
         Mode["Build Mode Gate\nPRODUCTION_MODE (1=Prod / 0=Dev)"]
         Probe["4-Step GPIO Integrity Engine\nBoot + Periodic 5s millis()\n3-Count Debounce"]
         Pins["GPIO 2 (LED Drive)\nGPIO 18 (Open-Drain VGND)\nGPIO 35 (ADC1_CH7 Sense)"]
@@ -37,9 +37,9 @@ flowchart TD
 
     Circuit(("External LED Circuit\nR1=330Ω | LED | R2=220Ω | R3=10kΩ"))
 
-    Mosquitto -- "led/control : ON / OFF" --> Router
+    Mosquitto -- "led/control : ON / OFF (ACL: read)" --> Router
     Router --> TLS
-    TLS -. "led/status : LED turned ON/OFF\nled/integrity (retained) : OK / FAULT" .-> Router
+    TLS -. "led/status : LED turned ON/OFF\nled/integrity (retained) : OK / FAULT (ACL: write)" .-> Router
     Router -.-> Mosquitto
     Mosquitto -.-> MQTTX
     Pins <--> Circuit
@@ -50,26 +50,40 @@ flowchart TD
 ## 3. Directory & File Structure
 
 ```text
-v2.1/
+.
 ├── MQTT/
-│   ├── MQTT.ino            # ESP32 MQTTS subscriber, LED controller, GPIO integrity monitor & Prod/Dev modes
-│   ├── nvs_creds.h         # Hardened AES-128-CTR encrypted NVS manager with ASCII/null-byte validation
-│   ├── ca_cert.h           # Root CA certificate header (auto-generated by generate_certs.sh)
-│   └── diagram.json        # Wokwi breadboard circuit definition for the 3-pin sensing hardware
+│   ├── MQTT.ino                # ESP32 mTLS subscriber, LED controller, GPIO integrity monitor & Prod/Dev modes
+│   ├── nvs_creds.h             # Hardened AES-128-CTR encrypted NVS manager (Wi-Fi + Broker IP + ASCII check)
+│   ├── ca_cert.h               # Root CA certificate header (auto-generated by generate_certs.sh)
+│   ├── client_cert.h.example   # Safe template for gitignored MQTT/client_cert.h (CLIENT_CERT + CLIENT_KEY)
+│   └── diagram.json            # Wokwi breadboard circuit definition for the 3-pin sensing hardware
 ├── mosquitto/
-│   ├── mosquitto.conf      # Mosquitto TLS 1.2+ & password auth config
-│   ├── generate_certs.sh   # OpenSSL PKI & ca_cert.h generator
-│   ├── passwd              # Hashed Mosquitto credentials
-│   └── certs/              # Generated ca.crt, ca.key, server.crt, server.key
-├── project/
-│   └── diagram.json        # Additional copy of Wokwi diagram
-├── suggested_circuit.png   # Reference circuit schematic for GPIO health sensing
-├── sys_architerture.png    # System architecture diagram
-├── GPIO.png / GPIO(1).png  # GPIO sensing reference visuals
-├── README.md               # Setup, wiring & hardware verification guide
-├── CODE_EXPLANATION.md     # Line-by-line code walkthrough
-└── DOCUMENTATION.md        # This comprehensive technical documentation
+│   ├── mosquitto.conf          # Mosquitto mTLS 1.2+, CN identity & ACL broker config
+│   ├── aclfile                 # Per-certificate-CN least-privilege topic ACLs
+│   ├── generate_certs.sh       # OpenSSL 4-cert mTLS PKI & header generator
+│   └── certs/                  # Generated ca.crt + gitignored keys & leaf certs (server, esp32, mqttx)
+├── wowki_diagram.png           # Wokwi breadboard circuit diagram
+├── sys_architerture.png        # System architecture diagram
+├── README.md                   # Setup, wiring & mTLS/hardware verification guide
+├── CODE_EXPLANATION.md         # Line-by-line code walkthrough
+└── DOCUMENTATION.md            # This comprehensive technical documentation
 ```
+
+---
+
+## 3.5 Mutual TLS (mTLS) PKI & ACL Architecture
+
+| Certificate / File | Subject `CN` | Key Usage / EKU | Role | Tracked in Git? |
+| :--- | :--- | :--- | :--- | :---: |
+| `mosquitto/certs/ca.crt` | `ESP32-LED-MQTT-CA` | `CA:TRUE`, `keyCertSign`, `cRLSign` | Root CA pinned on ESP32, Mosquitto, and MQTTX | Yes *(public cert)* |
+| `mosquitto/certs/server.crt` + `server.key` | `<BROKER_LAN_IP>` | `CA:FALSE`, `serverAuth`, SAN (`<IP>`, `127.0.0.1`, `localhost`) | Authenticates Mosquitto to clients | **No** *(gitignored)* |
+| `mosquitto/certs/esp32.crt` + `esp32.key` | `esp32-led-subscriber` | `CA:FALSE`, `clientAuth` | Authenticates ESP32 to Mosquitto (exported to `MQTT/client_cert.h`) | **No** *(gitignored)* |
+| `mosquitto/certs/mqttx.crt` + `mqttx.key` | `mqttx-controller` | `CA:FALSE`, `clientAuth` | Authenticates MQTTX / CLI operator to Mosquitto | **No** *(gitignored)* |
+
+**Topic ACL Matrix (`mosquitto/aclfile`):**
+- `user esp32-led-subscriber`: `topic read led/control`, `topic write led/status`, `topic write led/integrity`
+- `user mqttx-controller`: `topic write led/control`, `topic read led/status`, `topic read led/integrity`
+- Uncertified clients are dropped at the TLS handshake (`peer did not return a certificate`); certified clients with unlisted CNs receive zero topic permissions.
 
 ---
 
@@ -179,7 +193,7 @@ Rules are evaluated in strict top-to-bottom priority order inside `measureHardwa
 
 ## 6. Development Mode vs. Production Mode (`PRODUCTION_MODE`)
 
-Controlled at the top of `v2.1/MQTT/MQTT.ino` via preprocessor macro:
+Controlled at the top of `MQTT/MQTT.ino` via preprocessor macro:
 
 ```cpp
 #ifndef PRODUCTION_MODE
@@ -193,24 +207,27 @@ Controlled at the top of `v2.1/MQTT/MQTT.ino` via preprocessor macro:
 | **`DEV_PRINT*` Macros** | Expand to `Serial.print/println/printf` | Compiled out to no-ops (`do {} while (0)`) |
 | **Serial Startup & Network Logs** | Full Wi-Fi progress, ESP32 IP, NTP status, Mosquitto IP/port, `tlsClient.lastError()` mbedTLS strings | Suppressed. Prints only `Online.` on connect, or `Offline. Type RESET to reconfigure.` after repeated failures (60 Wi-Fi ticks or 5 MQTT failures) |
 | **MQTT Payload & ADC Telemetry** | Prints every incoming command and every `HW probe (mV) offSink=... onSink=... onFloat=... offFloat=... delta=... I~=...mA` | Suppressed from Serial Monitor |
-| **Credential Exposure** | **Never** prints Wi-Fi SSID/password or MQTT username/password | **Never** prints Wi-Fi SSID/password or MQTT username/password |
+| **Credential Exposure** | **Never** prints Wi-Fi SSID/password or client private keys | **Never** prints Wi-Fi SSID/password or client private keys |
 | **First-Boot Provisioning & `RESET`** | Fully active | Fully active |
 | **Encrypted MQTT Publishing** | Publishes to `led/status` and `led/integrity` | Publishes to `led/status` and `led/integrity` identically |
 
 ---
 
-## 7. Reliability & Security Hardening Over `v2`
+## 7. Reliability & Security Hardening (`v2.1` → `v3`)
 
-1. **Hardened `nvs_creds.h`:**
-   - Adds `isPrintableAscii()` validation on all 5 decrypted fields and checks `memchr(plain, '\0', dataLen) == nullptr` to reject corrupted/garbage NVS entries.
+1. **Mutual TLS (`mTLS`) & ACL Enforcement (`v3`):**
+   - `mosquitto/mosquitto.conf` enforces `require_certificate true`, `use_identity_as_username true`, `allow_anonymous false`, and `acl_file aclfile`.
+   - `MQTT/MQTT.ino` loads `CA_CERT`, `CLIENT_CERT`, and `CLIENT_KEY` onto `WiFiClientSecure` and connects without MQTT passwords (`mqtt.connect(MQTT_CLIENT_ID)`), protected by a `#if __has_include("client_cert.h")` compile guard.
+2. **Hardened `nvs_creds.h`:**
+   - Stores the 3 network settings (`wifiSsid`, `wifiPass`, `mqttHost`) encrypted with AES-128-CTR + hardware-TRNG IVs, validates `isPrintableAscii()` and `memchr(plain, '\0', dataLen) == nullptr`, and removes legacy `v2`/`v2.1` `"muser"`/`"mpass"` keys on save.
    - Uses `prefs.isKey(keyName)` before reading/removing keys and opens NVS read-write (`false`) in `load()` so first boot does not emit noisy ESP-IDF `NVS NOT_FOUND` logs.
    - `NvsCreds::save()` returns `bool`, allowing `provisionFromSerial()` to detect and retry failed writes.
-2. **Robust Serial Provisioning & `RESET`:**
+3. **Robust Serial Provisioning & `RESET`:**
    - `drainSerialInput()` clears stray CP2102/USB-bridge boot bytes.
-   - `provisionFromSerial()` waits for Enter (or `START`) with periodic 4 s reminders, supports typing `RESTART` at any of the `[1/5]`–`[5/5]` prompts, rejects spaces in Broker IP and MQTT Username, and properly swallows CRLF/LFCR pairs in `readLineBlocking()`.
+   - `provisionFromSerial()` waits for Enter (or `START`) with periodic 4 s reminders, supports typing `RESTART` at any of the `[1/3]`–`[3/3]` prompts, rejects spaces in Broker IP, and properly swallows CRLF/LFCR pairs in `readLineBlocking()`.
    - `checkSerialReset()` is completely non-blocking and works regardless of Serial Monitor line-ending setting (Newline, CR, Both, or even No line ending via a 400 ms inactivity fallback).
-3. **Network & TLS Hardening:**
-   - Increased `PubSubClient` packet buffer to `512` bytes (`MQTT_BUFFER_SIZE = 512`) so longer `led/integrity` fault messages never truncate or fail to publish.
+4. **Network & TLS Hardening:**
+   - `PubSubClient` packet buffer set to `512` bytes (`MQTT_BUFFER_SIZE = 512`) so longer `led/integrity` fault messages never truncate or fail to publish.
    - Explicit timeouts: `TLS_HANDSHAKE_TIMEOUT_S = 15` and `MQTT_SOCKET_TIMEOUT_S = 15`.
    - Calls `tlsClient.stop()` before each reconnect attempt to cleanly release stale sockets.
    - Configures `WiFi.persistent(false)` and `WiFi.setAutoReconnect(true)` to avoid wearing flash with redundant Wi-Fi SDK writes.
@@ -219,25 +236,25 @@ Controlled at the top of `v2.1/MQTT/MQTT.ino` via preprocessor macro:
 
 ## 8. Setup, Calibration & Verification Checklist
 
-1. **Broker & PKI Setup (same as `v2`):**
+1. **Broker & mTLS PKI Setup:**
    ```bash
-   cd v2.1/mosquitto
+   cd mosquitto
    ./generate_certs.sh <BROKER_LAN_IP>
-   mosquitto_passwd -c passwd esp32user && chmod 600 passwd
    mosquitto -c mosquitto.conf -v
    ```
-   *(Ensure MQTTX imports `v2.1/mosquitto/certs/ca.crt` specifically, as each `generate_certs.sh` run generates a new Root CA.)*
+   *(In MQTTX, import `mosquitto/certs/ca.crt`, `mosquitto/certs/mqttx.crt`, and `mosquitto/certs/mqttx.key`, leaving Username/Password empty.)*
 2. **Wire the Sensing Circuit (power disconnected):**
    - `GPIO 2` → `R1 (330 Ω)` → Red LED Anode → LED Cathode (`Node S`).
    - `Node S` → `R2 (220 Ω)` → `GPIO 18` (do **not** connect to physical `GND`).
    - `Node S` → sensing jumper → `GPIO 35`, with `R3 (10 kΩ)` from `GPIO 35` to physical `GND` on the ESP32 side.
 3. **Calibrate in Development Mode (`#define PRODUCTION_MODE 0`):**
-   - Upload `v2.1/MQTT/MQTT.ino`, provision credentials via Serial Monitor (`115200` baud, `Newline`), and subscribe to `led/#` in MQTTX or `mosquitto_sub`.
+   - Upload `MQTT/MQTT.ino`, provision the 3 network settings via Serial Monitor (`115200` baud, `Newline`), and subscribe to `led/status` & `led/integrity` in MQTTX or `mosquitto_sub` (using `mqttx.crt`/`mqttx.key`).
    - Verify `HW probe (mV)` prints healthy values (`offSink < 150`, `onSink ~480–630`, `onFloat ~1450–1750`, `offFloat < 150`) and `led/integrity` receives retained `OK: GPIO connections healthy`.
-4. **Verify LED Control & Reversible Fault Injection (~15 s per transition):**
+4. **Verify mTLS, ACLs, LED Control & Reversible Fault Injection (~15 s per transition):**
+   - Confirm uncertified `mosquitto_pub` is rejected at TLS handshake (`peer did not return a certificate`) and unauthorized topic publishes return `Not authorized`.
    - Send `ON` / `OFF` to `led/control` → verify LED state holds steady across periodic 5 s probes.
    - Unplug LED or `GPIO 2` or `GPIO 35` jumper → verify `FAULT: open circuit or LED removed (...)` → reconnect → `OK: GPIO connections healthy`.
    - Unplug `GPIO 18` or `R2` → verify `FAULT: virtual GND open (...)` → reconnect → `OK`.
    - Briefly jumper across LED anode-cathode (`~6 mA` safe) → verify `FAULT: suspected short circuit (...)` → remove jumper → `OK`.
 5. **Deploy in Production Mode (`#define PRODUCTION_MODE 1`):**
-   - Set `#define PRODUCTION_MODE 1`, re-upload, reset ESP32, and confirm Serial Monitor prints **only** `Online.` while `led/control`, `led/status`, and `led/integrity` continue operating over encrypted MQTTS.
+   - Set `#define PRODUCTION_MODE 1`, re-upload, reset ESP32, and confirm Serial Monitor prints **only** `Online.` while `led/control`, `led/status`, and `led/integrity` continue operating over Mutual TLS.

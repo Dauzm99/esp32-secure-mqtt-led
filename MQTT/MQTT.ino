@@ -5,6 +5,11 @@
 #include <esp_log.h>
 #include "nvs_creds.h"
 #include "ca_cert.h"
+#if __has_include("client_cert.h")
+#include "client_cert.h"
+#else
+#error "Missing MQTT/client_cert.h — run 'cd mosquitto && ./generate_certs.sh <BROKER_LAN_IP>' to generate mTLS certificates."
+#endif
 
 // Build mode: 1 = Production (minimal Serial output), 0 = Development (full debug logs)
 #ifndef PRODUCTION_MODE
@@ -21,12 +26,12 @@
 #define DEV_PRINTF(...) Serial.printf(__VA_ARGS__)
 #endif
 
-// MQTT over TLS (MQTTS) configuration — connects to the local Mosquitto broker
+// MQTT over Mutual TLS (mTLS / MQTTS) configuration — connects to the local Mosquitto broker
 constexpr uint16_t MQTT_PORT               = 8883;
 constexpr uint16_t MQTT_BUFFER_SIZE        = 512;
 constexpr uint16_t MQTT_SOCKET_TIMEOUT_S   = 15;
 constexpr uint16_t TLS_HANDSHAKE_TIMEOUT_S = 15;
-constexpr const char* MQTT_CLIENT_ID       = "esp32-led-subscriber";
+constexpr const char* MQTT_CLIENT_ID       = "esp32-led-subscriber";  // Matches client cert CN & mosquitto/aclfile
 constexpr const char* MQTT_CONTROL_TOPIC   = "led/control";    // Subscribe topic for LED commands
 constexpr const char* MQTT_STATUS_TOPIC    = "led/status";     // Publish topic for LED/connection status
 constexpr const char* MQTT_INTEGRITY_TOPIC = "led/integrity";  // Retained topic for hardware integrity state
@@ -328,7 +333,7 @@ bool readSerialField(const char* prompt, String& outValue, bool allowEmpty = fal
 
     String line = readLineBlocking();
     if (line.equalsIgnoreCase("RESTART")) {
-      Serial.println("-> Restarting setup from step [1/5]...\n");
+      Serial.println("-> Restarting setup from step [1/3]...\n");
       Serial.flush();
       return false;
     }
@@ -397,14 +402,12 @@ void provisionFromSerial() {
   }
 
   while (true) {
-    Serial.println("\nType RESTART at any prompt to start over from [1/5].");
+    Serial.println("\nType RESTART at any prompt to start over from [1/3].");
     Serial.flush();
 
-    if (!readSerialField("[1/5] Enter WiFi SSID:", creds.wifiSsid, false)) continue;
-    if (!readSerialField("[2/5] Enter WiFi Password (press Enter to leave empty for open WiFi):", creds.wifiPass, true)) continue;
-    if (!readSerialField("[3/5] Enter Mosquitto Broker IP (Host LAN IP, e.g. 192.168.1.10):", creds.mqttHost, false, true)) continue;
-    if (!readSerialField("[4/5] Enter MQTT Username:", creds.mqttUser, false, true)) continue;
-    if (!readSerialField("[5/5] Enter MQTT Password:", creds.mqttPass, false)) continue;
+    if (!readSerialField("[1/3] Enter WiFi SSID:", creds.wifiSsid, false)) continue;
+    if (!readSerialField("[2/3] Enter WiFi Password (press Enter to leave empty for open WiFi):", creds.wifiPass, true)) continue;
+    if (!readSerialField("[3/3] Enter Mosquitto Broker IP (Host LAN IP, e.g. 192.168.1.10):", creds.mqttHost, false, true)) continue;
 
     if (NvsCreds::save(creds)) {
       Serial.println("Credentials encrypted and saved to NVS!\n");
@@ -512,7 +515,8 @@ void onMqttMessage(char* topic, byte* payload, unsigned int length) {
   }
 }
 
-// Connects to the Mosquitto broker over TLS (port 8883) and subscribes
+// Connects to the Mosquitto broker over Mutual TLS (port 8883) and subscribes
+// Client identity is derived by Mosquitto from CLIENT_CERT's Common Name (CN)
 void connectMQTT() {
 #if PRODUCTION_MODE
   int failedAttempts = 0;
@@ -526,14 +530,12 @@ void connectMQTT() {
 
     tlsClient.stop();
 
-    DEV_PRINTF("Connecting to Mosquitto TLS (%s:%u)...\n",
+    DEV_PRINTF("Connecting to Mosquitto mTLS (%s:%u)...\n",
                creds.mqttHost.c_str(), MQTT_PORT);
 
-    bool ok = mqtt.connect(MQTT_CLIENT_ID,
-                           creds.mqttUser.c_str(),
-                           creds.mqttPass.c_str());
+    bool ok = mqtt.connect(MQTT_CLIENT_ID);
     if (ok) {
-      DEV_PRINTLN("Mosquitto TLS connected!");
+      DEV_PRINTLN("Mosquitto mTLS connected!");
       mqtt.subscribe(MQTT_CONTROL_TOPIC);
       DEV_PRINTF("Subscribed to topic: %s\n", MQTT_CONTROL_TOPIC);
       logStatus("ESP32 connected");
@@ -584,7 +586,7 @@ void setup() {
   Serial.begin(115200);
   delay(1000);
   Serial.flush();
-  DEV_PRINTLN("\n=== ESP32 LED Control v2.1 (Dev Mode) ===");
+  DEV_PRINTLN("\n=== ESP32 LED Control v3 (mTLS - Dev Mode) ===");
   Serial.flush();
 
   // Configure LED output, open-drain virtual GND, and ADC1 sensing input (no periman GPIO conflict)
@@ -613,8 +615,12 @@ void setup() {
   setupWiFi();
   syncTime();
 
-  // Pin our Root CA certificate so the ESP32 verifies the Mosquitto TLS server
+  // Configure Mutual TLS (mTLS):
+  // 1. Pin Root CA so the ESP32 verifies the Mosquitto TLS server
+  // 2. Load ESP32 client certificate & private key so Mosquitto verifies the ESP32
   tlsClient.setCACert(CA_CERT);
+  tlsClient.setCertificate(CLIENT_CERT);
+  tlsClient.setPrivateKey(CLIENT_KEY);
   tlsClient.setHandshakeTimeout(TLS_HANDSHAKE_TIMEOUT_S);
 
   mqtt.setBufferSize(MQTT_BUFFER_SIZE);

@@ -1,0 +1,16 @@
+# Per-certificate-CN Access Control List (mTLS — v3)
+# With `require_certificate true` and `use_identity_as_username true` in mosquitto.conf,
+# Mosquitto authenticates each client via its CA-signed X.509 certificate and uses
+# the certificate's Common Name (CN) as the MQTT username for ACL enforcement.
+
+# ESP32 LED controller node (mosquitto/certs/esp32.crt -> CN=esp32-led-subscriber)
+user esp32-led-subscriber
+topic read led/control
+topic write led/status
+topic write led/integrity
+
+# Operator desktop client / MQTTX / CLI (mosquitto/certs/mqttx.crt -> CN=mqttx-controller)
+user mqttx-controller
+topic write led/control
+topic read led/status
+topic read led/integrity

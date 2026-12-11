@@ -6,12 +6,13 @@
 #include <mbedtls/aes.h>
 #include <string.h>
 
+// Network settings persisted in AES-128-CTR encrypted NVS.
+// In v3 (mTLS), MQTT client authentication uses the X.509 client certificate
+// (CLIENT_CERT / CLIENT_KEY) instead of an MQTT username/password.
 struct Credentials {
   String wifiSsid;
   String wifiPass;
   String mqttHost;
-  String mqttUser;
-  String mqttPass;
 };
 
 namespace NvsCreds {
@@ -121,19 +122,13 @@ inline bool load(Credentials& creds) {
   creds.wifiSsid = getDecrypted(prefs, "ssid");
   creds.wifiPass = getDecrypted(prefs, "pass");
   creds.mqttHost = getDecrypted(prefs, "mhost");
-  creds.mqttUser = getDecrypted(prefs, "muser");
-  creds.mqttPass = getDecrypted(prefs, "mpass");
   prefs.end();
 
   bool valid = creds.wifiSsid.length() > 0 &&
                creds.mqttHost.length() > 0 &&
-               creds.mqttUser.length() > 0 &&
-               creds.mqttPass.length() > 0 &&
                isPrintableAscii(creds.wifiSsid) &&
                isPrintableAscii(creds.wifiPass) &&
-               isPrintableAscii(creds.mqttHost) &&
-               isPrintableAscii(creds.mqttUser) &&
-               isPrintableAscii(creds.mqttPass);
+               isPrintableAscii(creds.mqttHost);
   return valid;
 }
 
@@ -144,9 +139,14 @@ inline bool save(const Credentials& creds) {
   }
   bool ok = putEncrypted(prefs, "ssid", creds.wifiSsid) &&
             putEncrypted(prefs, "pass", creds.wifiPass) &&
-            putEncrypted(prefs, "mhost", creds.mqttHost) &&
-            putEncrypted(prefs, "muser", creds.mqttUser) &&
-            putEncrypted(prefs, "mpass", creds.mqttPass);
+            putEncrypted(prefs, "mhost", creds.mqttHost);
+  // Remove legacy v2/v2.1 MQTT username/password keys if upgrading to v3 mTLS
+  if (prefs.isKey("muser")) {
+    prefs.remove("muser");
+  }
+  if (prefs.isKey("mpass")) {
+    prefs.remove("mpass");
+  }
   prefs.end();
   return ok;
 }

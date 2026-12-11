@@ -1,10 +1,13 @@
-# Private keys, CSRs, serials, and broker password hashes
+# Private keys, CSRs, serials, leaf certs, ESP32 client key header, and legacy broker password hashes
 # (Regenerate per host with: cd mosquitto && ./generate_certs.sh <BROKER_LAN_IP>)
 mosquitto/certs/*.key
 mosquitto/certs/*.srl
 mosquitto/certs/*.csr
 mosquitto/certs/server.crt
+mosquitto/certs/esp32.crt
+mosquitto/certs/mqttx.crt
 mosquitto/passwd
+MQTT/client_cert.h
 
 # IDE / Editor metadata and archives
 .theia/
@@ -15,3 +18,4 @@ releases/
 
 # Local notes
 rewritten.md
+MTLS_V3_NOTES.md

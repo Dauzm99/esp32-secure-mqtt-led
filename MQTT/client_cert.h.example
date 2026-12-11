@@ -1,0 +1,18 @@
+#pragma once
+
+// Template for MQTT/client_cert.h (which is gitignored because it contains the ESP32 private key).
+// Do NOT paste real keys into this .example file.
+// Generate MQTT/client_cert.h automatically by running:
+//   cd mosquitto && ./generate_certs.sh <BROKER_LAN_IP>
+
+static const char CLIENT_CERT[] = R"EOF(
+-----BEGIN CERTIFICATE-----
+REPLACE_BY_RUNNING_MOSQUITTO_GENERATE_CERTS_SH
+-----END CERTIFICATE-----
+)EOF";
+
+static const char CLIENT_KEY[] = R"EOF(
+-----BEGIN PRIVATE KEY-----
+REPLACE_BY_RUNNING_MOSQUITTO_GENERATE_CERTS_SH
+-----END PRIVATE KEY-----
+)EOF";
