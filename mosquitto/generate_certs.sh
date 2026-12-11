@@ -2,11 +2,11 @@
 set -euo pipefail
 
 # Generates a self-signed CA and a Mosquitto TLS server certificate bound to
-# your laptop's LAN IP (plus localhost/127.0.0.1), then writes ../MQTT/ca_cert.h.
+# the broker host's LAN IP (plus localhost/127.0.0.1), then writes ../MQTT/ca_cert.h.
 #
 # Usage:
 #   cd mosquitto
-#   ./generate_certs.sh <LAPTOP_LAN_IP>
+#   ./generate_certs.sh <BROKER_LAN_IP>
 # Example:
 #   ./generate_certs.sh 192.168.1.10
 
@@ -16,8 +16,8 @@ CA_HEADER="$SCRIPT_DIR/../MQTT/ca_cert.h"
 
 BROKER_IP="${1:-}"
 if [[ -z "$BROKER_IP" ]]; then
-  echo "Usage: $0 <LAPTOP_LAN_IP>"
-  echo "Tip: find your IP with 'ip -4 addr show'"
+  echo "Usage: $0 <BROKER_LAN_IP>"
+  echo "Find the host IP with 'ip -4 addr show'"
   exit 1
 fi
 

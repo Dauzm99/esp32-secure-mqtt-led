@@ -1,5 +1,5 @@
 # Private keys, CSRs, serials, and broker password hashes
-# (Regenerate per host with: cd mosquitto && ./generate_certs.sh <LAPTOP_LAN_IP>)
+# (Regenerate per host with: cd mosquitto && ./generate_certs.sh <BROKER_LAN_IP>)
 mosquitto/certs/*.key
 mosquitto/certs/*.srl
 mosquitto/certs/*.csr

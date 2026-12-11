@@ -15,7 +15,7 @@
 
 ```mermaid
 flowchart TD
-    subgraph Laptop["Arch Linux Laptop (<LAPTOP_LAN_IP>)"]
+    subgraph Host["MQTT Broker Host (<BROKER_LAN_IP>)"]
         MQTTX["MQTTX Client\n(Publisher / Subscriber)"]
         Mosquitto["Eclipse Mosquitto Broker\nPort 8883 (TLS 1.2+)\nrequire_certificate false\nallow_anonymous false"]
         MQTTX -- "MQTTS (TLS 1.2+)\nlocalhost:8883" --> Mosquitto
@@ -222,7 +222,7 @@ Controlled at the top of `v2.1/MQTT/MQTT.ino` via preprocessor macro:
 1. **Broker & PKI Setup (same as `v2`):**
    ```bash
    cd v2.1/mosquitto
-   ./generate_certs.sh <LAPTOP_LAN_IP>
+   ./generate_certs.sh <BROKER_LAN_IP>
    mosquitto_passwd -c passwd esp32user && chmod 600 passwd
    mosquitto -c mosquitto.conf -v
    ```

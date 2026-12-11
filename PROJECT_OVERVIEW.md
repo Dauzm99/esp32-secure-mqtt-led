@@ -29,7 +29,7 @@ flowchart LR
 | :--- | :--- | :--- |
 | **`v1`** | [`v1/`](v1/README.md) | Baseline ESP32 LED control over public **EMQX** (`broker.emqx.io:1883`), subscriber-only (`esp32/led`), Serial Monitor logging. |
 | **`v1.1`** | [`v1.1/`](v1.1/README.md) | **Bidirectional MQTT**: ESP32 acts as both Subscriber (`esp32/led`) and Publisher (`esp32/led/status`) with loop-safe topic separation. |
-| **`v2`** | [`v2/`](v2/README.md) | **Local Mosquitto Broker** on Arch Linux laptop, **Server-Side TLS 1.2+ (`MQTTS:8883`)**, username/password auth (`allow_anonymous false`, `require_certificate false`), OpenSSL PKI script, and **AES-128-CTR encrypted NVS** credential storage (no hardcoded secrets). |
+| **`v2`** | [`v2/`](v2/README.md) | **Local Mosquitto Broker** on local host, **Server-Side TLS 1.2+ (`MQTTS:8883`)**, username/password auth (`allow_anonymous false`, `require_certificate false`), OpenSSL PKI script, and **AES-128-CTR encrypted NVS** credential storage (no hardcoded secrets). |
 | **`v2.1`** | [`v2.1/`](v2.1/README.md) | **Active GPIO Connection Health Detection** via redesigned 3-pin sensing circuit (`GPIO 2`, open-drain `GPIO 18`, `ADC1_CH7` `GPIO 35`), retained `led/integrity` telemetry, **Production vs. Development** build modes (`PRODUCTION_MODE`), and hardened NVS/Serial/TLS reliability. |
 
 ---
@@ -82,4 +82,4 @@ flowchart LR
 ## Security Reminder Before Pushing to GitHub
 
 - **`v1` & `v1.1`:** Replace any personal `WIFI_SSID` / `WIFI_PASSWORD` strings in `v1/MQTT/MQTT.ino` and `v1.1/MQTT/MQTT.ino` with placeholders before committing to a public repository.
-- **`v2` & `v2.1`:** Never commit private keys or password hashes (`mosquitto/certs/ca.key`, `mosquitto/certs/server.key`, `mosquitto/passwd`). Add them to `.gitignore` and regenerate them per host with `./generate_certs.sh <LAPTOP_LAN_IP>`.
+- **`v2` & `v2.1`:** Never commit private keys or password hashes (`mosquitto/certs/ca.key`, `mosquitto/certs/server.key`, `mosquitto/passwd`). Add them to `.gitignore` and regenerate them per host with `./generate_certs.sh <BROKER_LAN_IP>`.

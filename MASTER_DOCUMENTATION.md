@@ -19,7 +19,7 @@ This master documentation index summarizes the end-to-end engineering evolution 
 
 | Capability | `v1` | `v1.1` | `v2` | `v2.1` |
 | :--- | :---: | :---: | :---: | :---: |
-| **MQTT Broker** | Public EMQX (`broker.emqx.io`) | Public EMQX (`broker.emqx.io`) | Local Mosquitto (Arch Linux laptop) | Local Mosquitto (Arch Linux laptop) |
+| **MQTT Broker** | Public EMQX (`broker.emqx.io`) | Public EMQX (`broker.emqx.io`) | Local Mosquitto | Local Mosquitto |
 | **Transport & Port** | Plain TCP (`1883`) | Plain TCP (`1883`) | TLS 1.2+ / MQTTS (`8883`) | TLS 1.2+ / MQTTS (`8883`) |
 | **Server TLS Verification** | None | None | Pinned Self-Signed Root CA (`ca_cert.h`) | Pinned Self-Signed Root CA (`ca_cert.h`) |
 | **Client Cert Required (mTLS)** | No | No | No (`require_certificate false`) | No (`require_certificate false`) |
@@ -62,7 +62,7 @@ flowchart LR
 - Separated subscribe and publish topics to prevent infinite publish-subscribe echo loops.
 
 ### `v2` — Local TLS Broker & Encrypted NVS
-- Migrated from the public cloud broker to a self-hosted **Mosquitto** broker on the operator's Arch Linux laptop (`mosquitto.conf`, `generate_certs.sh`, `passwd`).
+- Migrated from the public cloud broker to a self-hosted **Mosquitto** broker on the local host (`mosquitto.conf`, `generate_certs.sh`, `passwd`).
 - Enabled **Server-Side TLS 1.2+** (`port 8883`, `require_certificate false`, `allow_anonymous false`): the ESP32 verifies the broker using a pinned self-signed Root CA (`ca_cert.h`) and authenticates via MQTT username/password over the encrypted TLS channel.
 - Replaced hardcoded Wi-Fi/MQTT secrets with **AES-128-CTR encrypted NVS** (`nvs_creds.h`) using a hardware eFuse MAC-bound key and per-write hardware-TRNG 16-byte IVs, provisioned interactively via Serial Monitor with runtime `RESET`.
 

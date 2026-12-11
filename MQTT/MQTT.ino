@@ -21,7 +21,7 @@
 #define DEV_PRINTF(...) Serial.printf(__VA_ARGS__)
 #endif
 
-// MQTT over TLS (MQTTS) configuration — connects to Mosquitto on your laptop
+// MQTT over TLS (MQTTS) configuration — connects to the local Mosquitto broker
 constexpr uint16_t MQTT_PORT               = 8883;
 constexpr uint16_t MQTT_BUFFER_SIZE        = 512;
 constexpr uint16_t MQTT_SOCKET_TIMEOUT_S   = 15;
@@ -402,7 +402,7 @@ void provisionFromSerial() {
 
     if (!readSerialField("[1/5] Enter WiFi SSID:", creds.wifiSsid, false)) continue;
     if (!readSerialField("[2/5] Enter WiFi Password (press Enter to leave empty for open WiFi):", creds.wifiPass, true)) continue;
-    if (!readSerialField("[3/5] Enter Mosquitto Broker IP (Laptop LAN IP, e.g. 192.168.1.10):", creds.mqttHost, false, true)) continue;
+    if (!readSerialField("[3/5] Enter Mosquitto Broker IP (Host LAN IP, e.g. 192.168.1.10):", creds.mqttHost, false, true)) continue;
     if (!readSerialField("[4/5] Enter MQTT Username:", creds.mqttUser, false, true)) continue;
     if (!readSerialField("[5/5] Enter MQTT Password:", creds.mqttPass, false)) continue;
 
@@ -512,7 +512,7 @@ void onMqttMessage(char* topic, byte* payload, unsigned int length) {
   }
 }
 
-// Connects to the laptop's Mosquitto broker over TLS (port 8883) and subscribes
+// Connects to the Mosquitto broker over TLS (port 8883) and subscribes
 void connectMQTT() {
 #if PRODUCTION_MODE
   int failedAttempts = 0;

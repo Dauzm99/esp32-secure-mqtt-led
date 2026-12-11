@@ -36,7 +36,7 @@ flowchart LR
 
 | Capability | `v1` | `v1.1` | `v2` | `v2.1` |
 | :--- | :---: | :---: | :---: | :---: |
-| **MQTT Broker** | Public EMQX (`broker.emqx.io`) | Public EMQX (`broker.emqx.io`) | Local Mosquitto (Arch Linux) | Local Mosquitto (Arch Linux) |
+| **MQTT Broker** | Public EMQX (`broker.emqx.io`) | Public EMQX (`broker.emqx.io`) | Local Mosquitto | Local Mosquitto |
 | **Transport & Port** | Plain TCP (`1883`) | Plain TCP (`1883`) | TLS 1.2+ / MQTTS (`8883`) | TLS 1.2+ / MQTTS (`8883`) |
 | **Broker Verification** | None | None | Pinned Root CA (`ca_cert.h`) | Pinned Root CA (`ca_cert.h`) |
 | **Broker Authentication** | Anonymous | Anonymous | Username + Password (`passwd`) | Username + Password (`passwd`) |
@@ -74,7 +74,7 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-    subgraph Laptop["Your Arch Linux Laptop (<LAPTOP_LAN_IP>)"]
+    subgraph Host["MQTT Broker Host (<BROKER_LAN_IP>)"]
         MQTTX["MQTTX\n(Publisher / Subscriber)"]
         Mosquitto["Mosquitto Broker\n(TLS Port 8883 + Username/Password)"]
         MQTTX -- "MQTTS (TLS 1.2+)\nlocalhost:8883" --> Mosquitto
@@ -110,7 +110,7 @@ flowchart TD
 
 ![Wokwi Circuit Diagram](wowki_diagram.png)
 
-> **Wokwi Diagram:** You can also load [`MQTT/diagram.json`](MQTT/diagram.json) directly in [Wokwi](https://wokwi.com/) (paste its contents into `diagram.json` in a Wokwi ESP32 project) to recreate and view this exact circuit diagram interactively.
+> **Wokwi Diagram:** Load [`MQTT/diagram.json`](MQTT/diagram.json) in [Wokwi](https://wokwi.com/) (paste its contents into `diagram.json` in a Wokwi ESP32 project) to recreate and inspect this circuit diagram interactively.
 
 ### Pin Assignments & Component Values (Standard Red LED)
 
@@ -189,7 +189,7 @@ Configured at the top of [`MQTT/MQTT.ino`](MQTT/MQTT.ino):
 ├── DOCUMENTATION.md            # Extensive v2.1 technical documentation
 ├── CODE_EXPLANATION.md         # Line-by-line code explanation
 ├── versions.txt                # Original version notes
-└── README.md                   # This guide
+└── README.md                   # Project README
 ```
 
 ---
@@ -197,13 +197,13 @@ Configured at the top of [`MQTT/MQTT.ino`](MQTT/MQTT.ino):
 ## Step-by-Step Setup
 
 ### 1. Prerequisites
-- **Arch Linux Laptop:** `sudo pacman -S mosquitto openssl` + **MQTTX**
+- **Broker Host (Linux):** `mosquitto` + `openssl` (e.g., `sudo pacman -S mosquitto openssl` on Arch Linux) + **MQTTX**
 - **Arduino IDE:** `esp32` board package + **PubSubClient** library
 
 ### 2. Generate Certs, Password File & Start Mosquitto
 ```bash
 cd mosquitto
-./generate_certs.sh <LAPTOP_LAN_IP>
+./generate_certs.sh <BROKER_LAN_IP>
 mosquitto_passwd -c passwd esp32user
 chmod 600 passwd
 # Open port 8883/tcp in UFW/firewalld if active
@@ -221,8 +221,8 @@ mosquitto -c mosquitto.conf -v
 
 | Setting | Value |
 | :--- | :--- |
-| **Protocol / Host / Port** | `mqtts://localhost:8883` (or `<LAPTOP_LAN_IP>`) |
-| **Username / Password** | Your Mosquitto credentials |
+| **Protocol / Host / Port** | `mqtts://localhost:8883` (or `<BROKER_LAN_IP>`) |
+| **Username / Password** | Configured Mosquitto credentials |
 | **SSL/TLS & SSL Secure** | **ON** / **ON** |
 | **Certificate / CA File** | **Self signed** / `mosquitto/certs/ca.crt` |
 | **Client Cert / Key** | *(leave empty)* |
@@ -250,7 +250,7 @@ mosquitto -c mosquitto.conf -v
 | Serial Monitor prints only `Online.` (or `Offline. Type RESET to reconfigure.`) | Expected in `PRODUCTION_MODE 1`. Set `#define PRODUCTION_MODE 0` temporarily to view connection, TLS, and ADC debug logs. |
 | Garbled characters on boot | Confirm baud rate is **`115200`**. (ESP32 boards with a 26 MHz crystal output brief ROM boot messages at 74880 baud before `setup()` starts.) |
 | MQTTX fails to connect | Each `generate_certs.sh` run creates a new Root CA—point MQTTX's **CA File** specifically to `mosquitto/certs/ca.crt`, leave Client Cert/Key blank, and check `mosquitto/passwd`. |
-| `unexpected electrical response` on a working LED | Switch to `PRODUCTION_MODE 0`, read `HW probe (mV)` values, and calibrate `THRESH_*_MV` for your LED/resistors. |
+| `unexpected electrical response` on a working LED | Switch to `PRODUCTION_MODE 0`, read `HW probe (mV)` values, and calibrate `THRESH_*_MV` for the target LED/resistors. |
 | `failed (rc=-2, tls=...)` in Dev mode | Inspect the printed `tls=` error; check Mosquitto is running, port `8883/tcp` is open, cert SAN matches current LAN IP, and `MQTT.ino` was re-uploaded after `ca_cert.h` updated. |
 
 ---
