@@ -16,6 +16,10 @@ MQTT/client_cert.h
 # Locally exported release packages
 releases/
 
-# Local notes
+# Local notes, walkthroughs, and unused/outdated diagrams
 rewritten.md
 MTLS_V3_NOTES.md
+CODE_EXPLANATION.md
+versions.txt
+sys_architerture.png
+nvs_tecq.png

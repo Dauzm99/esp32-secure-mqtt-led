@@ -14,7 +14,6 @@ Production-hardened ESP32 LED controller running against a **local Mosquitto Mut
 | **[Project Overview](PROJECT_OVERVIEW.md)** | High-level project evolution (`v1` → `v3`), version summaries, and feature comparison matrix. |
 | **[Master Documentation](MASTER_DOCUMENTATION.md)** | End-to-end engineering documentation and milestone index across all five releases (`v1`, `v1.1`, `v2`, `v2.1`, `v3`). |
 | **[`v3` Technical Documentation](DOCUMENTATION.md)** | Detailed architecture, mTLS PKI & ACLs, electrical circuit analysis, NVS design, and integrity state machine for `v3`. |
-| **[Line-by-Line Code Explanation](CODE_EXPLANATION.md)** | Complete walkthrough of `MQTT.ino`, `nvs_creds.h`, `ca_cert.h`, `client_cert.h.example`, `mosquitto.conf`, `aclfile`, `generate_certs.sh`, and `diagram.json`. |
 
 ---
 
@@ -187,12 +186,9 @@ Configured at the top of [`MQTT/MQTT.ino`](MQTT/MQTT.ino):
 │   ├── aclfile                 # Per-certificate-CN least-privilege topic ACLs
 │   └── generate_certs.sh       # Generates Root CA + Server + ESP32 + MQTTX mTLS certs & headers
 ├── wowki_diagram.png           # Wokwi breadboard circuit diagram
-├── sys_architerture.png        # System architecture diagram
 ├── PROJECT_OVERVIEW.md         # High-level project evolution & version matrix
 ├── MASTER_DOCUMENTATION.md     # Master engineering documentation across v1 → v3
 ├── DOCUMENTATION.md            # Extensive v3 technical documentation
-├── CODE_EXPLANATION.md         # Line-by-line code explanation
-├── versions.txt                # Original version notes
 └── README.md                   # Project README
 ```
 

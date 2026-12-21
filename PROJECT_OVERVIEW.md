@@ -61,8 +61,6 @@ flowchart LR
 ├── PROJECT_OVERVIEW.md         # This repository overview & version comparison
 ├── MASTER_DOCUMENTATION.md     # Master technical documentation & milestone index
 ├── DOCUMENTATION.md            # Detailed v3 technical specification
-├── CODE_EXPLANATION.md         # Line-by-line code walkthrough
-├── versions.txt                # Version progression notes
 ├── MQTT/
 │   ├── MQTT.ino                # ESP32 mTLS subscriber, LED controller, GPIO monitor & Prod/Dev modes
 │   ├── nvs_creds.h             # Hardened AES-128-CTR encrypted NVS helper

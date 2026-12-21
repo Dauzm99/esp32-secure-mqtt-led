@@ -63,9 +63,7 @@ flowchart TD
 │   ├── generate_certs.sh       # OpenSSL 4-cert mTLS PKI & header generator
 │   └── certs/                  # Generated ca.crt + gitignored keys & leaf certs (server, esp32, mqttx)
 ├── wowki_diagram.png           # Wokwi breadboard circuit diagram
-├── sys_architerture.png        # System architecture diagram
 ├── README.md                   # Setup, wiring & mTLS/hardware verification guide
-├── CODE_EXPLANATION.md         # Line-by-line code walkthrough
 └── DOCUMENTATION.md            # This comprehensive technical documentation
 ```
 
