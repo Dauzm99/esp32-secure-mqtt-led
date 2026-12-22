@@ -13,13 +13,21 @@ MQTT/client_cert.h
 .theia/
 *.zip
 
-# Locally exported release packages
+# Locally exported release packages and compiled build artifacts
 releases/
+build/
+__pycache__/
+*.pyc
 
 # Local notes, walkthroughs, and unused/outdated diagrams
 rewritten.md
 MTLS_V3_NOTES.md
 CODE_EXPLANATION.md
+V4_BOOTLOADER_EXPLAINED.md
+ESP32_COMPLETE_GUIDE.md
+ESP32_GLOSSARY.md
+V4_LIVE_TEST_SUMMARY.md
+COMMANDS_CHEATSHEET.md
 versions.txt
 sys_architerture.png
 nvs_tecq.png

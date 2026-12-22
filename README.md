@@ -1,25 +1,26 @@
-# ESP32 MQTT LED Control — Mutual TLS (mTLS), Encrypted NVS, GPIO Health Detection & Prod/Dev Modes (`v3`)
+# ESP32 MQTT LED Control — Custom UART Bootloader, Mutual TLS (mTLS), Encrypted NVS & GPIO Health Detection (`v4`)
 
-![Version](https://img.shields.io/badge/Version-v3-blue)
+![Version](https://img.shields.io/badge/Version-v4-blue)
+![Bootloader](https://img.shields.io/badge/Bootloader-Custom%20UART%20Packet%20Bootloader-purple)
 ![Broker](https://img.shields.io/badge/Broker-Local%20Mosquitto%20(mTLS%208883)-orange)
 ![Security](https://img.shields.io/badge/Security-mTLS%201.2%2B%20%2B%20ACLs%20%2B%20Encrypted%20NVS-green)
 ![Hardware](https://img.shields.io/badge/Diagnostics-GPIO%20Integrity%20Monitor-red)
 
-Production-hardened ESP32 LED controller running against a **local Mosquitto Mutual TLS (`mTLS`) broker (`MQTTS:8883`)** with **X.509 client certificate authentication**, **per-certificate-CN topic ACLs**, **AES-128-CTR encrypted NVS**, **active 3-pin GPIO connection health detection** (published as retained messages on `led/integrity`), and compile-time **Production vs. Development modes (`PRODUCTION_MODE`)**.
+Production-hardened ESP32 LED controller featuring a **minimal custom UART packet-based bootloader** with **strictly separated bootloader (`0x10000`) and application (`0x90000`) flash memory regions**, a **Python host firmware flasher (`tools/uart_flasher.py`)** with **CRC-32 ARQ packet transfer** and **full flash read-back CRC-32 + SHA-256 validation** (flashing without JTAG), running the `v3` **local Mosquitto Mutual TLS (`mTLS`)** controller with **AES-128-CTR encrypted NVS**, **active 3-pin GPIO connection health detection**, and **Production/Development build modes**.
 
 ## Documentation Index
 
 | Document | Description |
 | :--- | :--- |
-| **[Project Overview](PROJECT_OVERVIEW.md)** | High-level project evolution (`v1` → `v3`), version summaries, and feature comparison matrix. |
-| **[Master Documentation](MASTER_DOCUMENTATION.md)** | End-to-end engineering documentation and milestone index across all five releases (`v1`, `v1.1`, `v2`, `v2.1`, `v3`). |
-| **[`v3` Technical Documentation](DOCUMENTATION.md)** | Detailed architecture, mTLS PKI & ACLs, electrical circuit analysis, NVS design, and integrity state machine for `v3`. |
+| **[Project Overview](PROJECT_OVERVIEW.md)** | High-level project evolution (`v1` → `v4`), version summaries, and feature comparison matrix. |
+| **[Master Documentation](MASTER_DOCUMENTATION.md)** | End-to-end engineering documentation and milestone index across all six releases (`v1`, `v1.1`, `v2`, `v2.1`, `v3`, `v4`). |
+| **[`v4` Technical Documentation](DOCUMENTATION.md)** | Detailed bootloader memory map, UART packet protocol, flash validation pipeline, mTLS PKI & ACLs, electrical circuit analysis, and NVS design. |
 
 ---
 
-## Project Evolution (`v1` → `v3`)
+## Project Evolution (`v1` → `v4`)
 
-This repository tracks the incremental progression from a basic public-cloud MQTT subscriber (`v1`) to a locally hosted, **Mutual TLS (mTLS)** authenticated, ACL-authorized, NVS-secured, hardware-fault-detecting IoT node (`v3`). Previous milestones are preserved via Git tags ([`v1`](https://github.com/Dauzm99/esp32-secure-mqtt-led/tree/v1), [`v1.1`](https://github.com/Dauzm99/esp32-secure-mqtt-led/tree/v1.1), [`v2`](https://github.com/Dauzm99/esp32-secure-mqtt-led/tree/v2), [`v2.1`](https://github.com/Dauzm99/esp32-secure-mqtt-led/tree/v2.1)). See [`PROJECT_OVERVIEW.md`](PROJECT_OVERVIEW.md) and [`MASTER_DOCUMENTATION.md`](MASTER_DOCUMENTATION.md) for the standalone overview and master index.
+This repository tracks the incremental progression from a basic public-cloud MQTT subscriber (`v1`) to a locally hosted, **Mutual TLS (mTLS)** authenticated, hardware-fault-detecting IoT node (`v3`) with a **custom minimal UART bootloader and Python packet flasher (`v4`)**. Previous milestones are preserved via Git tags ([`v1`](https://github.com/Dauzm99/esp32-secure-mqtt-led/tree/v1), [`v1.1`](https://github.com/Dauzm99/esp32-secure-mqtt-led/tree/v1.1), [`v2`](https://github.com/Dauzm99/esp32-secure-mqtt-led/tree/v2), [`v2.1`](https://github.com/Dauzm99/esp32-secure-mqtt-led/tree/v2.1), [`v3`](https://github.com/Dauzm99/esp32-secure-mqtt-led/tree/v3)). See [`PROJECT_OVERVIEW.md`](PROJECT_OVERVIEW.md) and [`MASTER_DOCUMENTATION.md`](MASTER_DOCUMENTATION.md) for the standalone overview and master index.
 
 ```mermaid
 flowchart LR
@@ -28,46 +29,109 @@ flowchart LR
     V2["v2\nLocal Mosquitto (8883 TLS)\nServer-Side CA + User/Pass\nAES-128-CTR Encrypted NVS"]
     V21["v2.1\n3-Pin GPIO Health Circuit\nRetained led/integrity\nProd / Dev Build Modes"]
     V3["v3\nFull Mutual TLS (mTLS)\nX.509 Client Certs + CN Identity\nPer-CN Topic ACLs"]
+    V4["v4\nCustom UART Bootloader\nSeparate Boot/App Regions\nPython Packet Flasher + Verify"]
 
-    V1 --> V11 --> V2 --> V21 --> V3
+    V1 --> V11 --> V2 --> V21 --> V3 --> V4
 ```
 
 ### Feature Comparison Matrix
 
-| Capability | `v1` | `v1.1` | `v2` | `v2.1` | `v3` |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **MQTT Broker** | Public EMQX (`broker.emqx.io`) | Public EMQX (`broker.emqx.io`) | Local Mosquitto | Local Mosquitto | Local Mosquitto |
-| **Transport & Port** | Plain TCP (`1883`) | Plain TCP (`1883`) | TLS 1.2+ (`8883`) | TLS 1.2+ (`8883`) | **Mutual TLS 1.2+ (`8883`)** |
-| **Broker Verification** | None | None | Pinned Root CA | Pinned Root CA | Pinned Root CA (`ca_cert.h`) |
-| **Client Authentication** | Anonymous | Anonymous | Username / Password | Username / Password | **X.509 Client Cert (`mTLS`)** |
-| **Topic Authorization** | None | None | None | None | **Per-CN ACL (`mosquitto/aclfile`)** |
-| **ESP32 MQTT Role** | Subscriber only | Subscriber + Publisher | Subscriber + Publisher | Subscriber + Publisher + Health Monitor | Subscriber + Publisher + Health Monitor |
-| **Subscribe / Publish Topics** | `esp32/led` / *(Serial only)* | `esp32/led` / `esp32/led/status` | `led/control` / `led/status` | `led/control` / `led/status`, `led/integrity` (retained) | `led/control` *(RO)* / `led/status`, `led/integrity` *(WO)* |
-| **Credential Storage** | Hardcoded plaintext | Hardcoded plaintext | AES-128-CTR NVS (5 fields) | Hardened NVS + ASCII validation | **Hardened NVS (3 network fields) + gitignored `client_cert.h`** |
-| **Provisioning & `RESET`** | Edit source & reflash | Edit source & reflash | First-boot Serial + `RESET` | Hardened Serial (`START`/`RESTART`) + `RESET` | **3-step Serial (`START`/`RESTART`) + `RESET`** |
-| **GPIO Hardware Health Probe** | No | No | No | 3-pin sensing circuit, 4-step ~2.5 ms probe, 8 states | 3-pin sensing circuit, 4-step ~2.5 ms probe, 8 states |
-| **Production / Dev Modes** | No | No | No | Yes (`PRODUCTION_MODE 1` / `0`) | Yes (`PRODUCTION_MODE 1` / `0`) |
+| Capability | `v1` | `v1.1` | `v2` | `v2.1` | `v3` | `v4` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **MQTT Broker** | Public EMQX | Public EMQX | Local Mosquitto | Local Mosquitto | Local Mosquitto | Local Mosquitto |
+| **Transport & Port** | Plain TCP (`1883`) | Plain TCP (`1883`) | TLS 1.2+ (`8883`) | TLS 1.2+ (`8883`) | Mutual TLS 1.2+ (`8883`) | Mutual TLS 1.2+ (`8883`) |
+| **Broker / Client Auth** | None / Anonymous | None / Anonymous | Pinned CA / User+Pass | Pinned CA / User+Pass | Pinned CA / X.509 mTLS | Pinned CA / X.509 mTLS |
+| **Topic Authorization** | None | None | None | None | Per-CN ACL (`mosquitto/aclfile`) | Per-CN ACL (`mosquitto/aclfile`) |
+| **Credential Storage** | Hardcoded | Hardcoded | AES-128-CTR NVS | Hardened NVS | Hardened NVS (3 fields) + `client_cert.h` | Hardened NVS (preserved across updates) |
+| **GPIO Hardware Probe** | No | No | No | 3-pin, 4-step, 8 states | 3-pin, 4-step, 8 states | 3-pin, 4-step, 8 states |
+| **Prod / Dev Modes** | No | No | No | Yes (`PRODUCTION_MODE`) | Yes (`PRODUCTION_MODE`) | Yes (`PRODUCTION_MODE`) |
+| **Separate Boot/App Regions** | No | No | No | No | No | **Yes (`0x10000` / `0x90000` / `0x290000`)** |
+| **Python UART Packet Flasher** | No | No | No | No | No | **Yes (`tools/uart_flasher.py`, CRC-32 + SHA-256)** |
 
 <details>
-<summary>Summary of Key Milestones (<code>v1</code> → <code>v3</code>)</summary>
+<summary>Summary of Key Milestones (<code>v1</code> → <code>v4</code>)</summary>
 
 - **`v1` — Cloud MQTT Foundation:** Basic Wi-Fi Station connectivity and MQTT 3.1.1 control (`PubSubClient`) over `broker.emqx.io:1883`, MAC-derived Client ID (`esp32_led_<hex>`), `ON`/`OFF` payloads on `esp32/led` controlling `GPIO 2`, Serial Monitor logging only.
 - **`v1.1` — Bidirectional Telemetry:** Added `esp32/led/status` and a `logMessage()` helper so connection events, subscriptions, received commands, LED state changes, and errors are published over MQTT alongside Serial logging, with loop-safe topic separation.
 - **`v2` — Local TLS Broker & Encrypted NVS:** Migrated to a self-hosted Mosquitto broker (`mosquitto.conf`, `generate_certs.sh`, `passwd`) with Server-Side TLS 1.2+ (`MQTTS:8883`, pinned Root CA, username/password auth) and replaced hardcoded secrets with AES-128-CTR encrypted NVS (`nvs_creds.h`) provisioned interactively over Serial with runtime `RESET`.
 - **`v2.1` — Hardware Integrity Monitoring & Production Hardening:** Redesigned the LED circuit into a 3-pin sensing topology (`GPIO 2`, open-drain `GPIO 18`, `ADC1_CH7` `GPIO 35`), added the ~`2.5 ms` 4-step probe with 3-sample debouncing publishing retained telemetry to `led/integrity`, and introduced `PRODUCTION_MODE` (`1` = Production, `0` = Development).
 - **`v3` — Full Mutual TLS (mTLS) & Least-Privilege Topic ACLs:** Enabled `require_certificate true`, `use_identity_as_username true`, and per-CN topic ACLs (`mosquitto/aclfile`) on Mosquitto; generated dedicated `clientAuth` X.509 certificates for the ESP32 (`CN=esp32-led-subscriber`) and MQTTX (`CN=mqttx-controller`); loaded `CLIENT_CERT`/`CLIENT_KEY` on `WiFiClientSecure` from gitignored `MQTT/client_cert.h`; removed MQTT passwords completely and streamlined NVS provisioning to 3 network fields.
+- **`v4` — Minimal Custom UART Bootloader & Python Packet Flasher:** Partitioned 4 MB flash into strictly separate `uart_boot` (`factory @ 0x10000`, 512 KB), `app` (`ota_0 @ 0x90000`, 2048 KB), and `boot_meta` (`0x290000`, 64 KB) regions; implemented a framed CRC-32 stop-and-wait ARQ UART bootloader (`bootloader/bootloader.ino`) and Python flasher (`tools/uart_flasher.py`); added multi-layer post-write validation (`esp_ota_end` + flash read-back CRC-32 & SHA-256 + `BootMetadata`) before switching boot targets and executing the validated application without JTAG.
 
 </details>
 
 ---
 
-## What's New in `v3` (mTLS)
+## What's New in `v4` (Custom UART Bootloader)
 
-- **Full Mutual TLS (`mTLS`) Authentication:** Mosquitto enforces `require_certificate true` and `use_identity_as_username true`—rejecting uncertified clients at the TLS handshake layer before any MQTT packet is processed.
-- **4-Certificate OpenSSL PKI (`mosquitto/generate_certs.sh`):** Generates the Root CA (`ca.crt`), SAN-bound broker cert (`server.crt`, `serverAuth`), ESP32 client cert (`esp32.crt`, `CN=esp32-led-subscriber`, `clientAuth`), and MQTTX/CLI client cert (`mqttx.crt`, `CN=mqttx-controller`, `clientAuth`), verifying every chain and X.509 purpose automatically.
-- **Per-Certificate-CN Topic ACLs (`mosquitto/aclfile`):** Enforces least privilege—`esp32-led-subscriber` can only read `led/control` and write `led/status` & `led/integrity`, while `mqttx-controller` can only write `led/control` and read `led/status` & `led/integrity`.
-- **Passwordless MQTT & Streamlined Encrypted NVS:** ESP32 authenticates via `tlsClient.setCACert(CA_CERT)`, `tlsClient.setCertificate(CLIENT_CERT)`, and `tlsClient.setPrivateKey(CLIENT_KEY)` (from gitignored `MQTT/client_cert.h` with a `#if __has_include` compile guard); Serial provisioning drops from 5 prompts to 3 (`WiFi SSID`, `WiFi Password`, `Broker IP`), and `NvsCreds::save()` scrubs legacy `v2`/`v2.1` MQTT password keys automatically.
-- **Retains All `v2.1` Capabilities:** Active 3-pin GPIO integrity monitoring (`led/integrity`), `PRODUCTION_MODE 1` / `0`, hardened Serial provisioning (`START`/`RESTART`/`RESET`), and `15 s` TLS/socket timeouts.
+- **Functioning Minimal Bootloader (`bootloader/bootloader.ino`):** Self-contained, zero-Wi-Fi/zero-TLS UART bootloader (~273 KB) residing permanently in the `uart_boot` (`factory @ 0x10000`) flash region.
+- **Strictly Separate Memory Regions (`partitions.csv`):** Isolates the bootloader (`0x010000`–`0x08FFFF`), application (`0x090000`–`0x28FFFF`), encrypted `nvs` credentials (`0x009000`–`0x00DFFF`), and CRC-32-protected `boot_meta` validation record (`0x290000`–`0x29FFFF`). Interrupted or corrupt flashes never touch the bootloader or NVS.
+- **Packet-Based UART Firmware Transfer (`bootloader/protocol.h` & `tools/uart_flasher.py`):** Streams compiled `.bin` files from a PC in framed packets (`0xAA 0x55 | TYPE | SEQ | LEN | PAYLOAD (≤1024 B) | CRC32`) with stop-and-wait ARQ retries (`ACK`/`NAK`), idempotent duplicate handling, and sequential sector erase (`OTA_WITH_SEQUENTIAL_WRITES`).
+- **JTAG-Free Flashing & Seamless Re-Entry:** One-time bootloader installation uses standard USB-UART (`./tools/build_and_install.sh install-bootloader`). Every subsequent application update runs purely through `tools/uart_flasher.py`: running apps (`MQTT/MQTT.ino` and `test_app/test_app.ino`) accept `BOOTLOAD` / `UPDATE` over UART (or holding the onboard `BOOT` button `GPIO 0` for 2 s) to jump back into `uart_boot` automatically.
+- **Application Execution Only After Full Validation:** On `CMD_END` (and every bootloader auto-boot), the bootloader verifies exact size, ESP32 binary image structure (`esp_ota_end` / `0xE9` header), **full flash read-back IEEE CRC-32 and SHA-256** directly from the `app` partition, and persists `BootMetadata` before updating `otadata` and rebooting into the application.
+- **Sample Test App Included (`test_app/test_app.ino`):** Lightweight blinking/heartbeat application for rapidly verifying UART packet flashing, CRC fault recovery, and switching between `test_app` and `MQTT`.
+
+### Flash Memory Map (4 MB ESP32 — `partitions.csv`)
+
+| Region | Partition Name | Type / SubType | Start Address | Size | Purpose |
+| :--- | :--- | :--- | :---: | :---: | :--- |
+| **Stage-2 Bootstrap** | *(ESP32 ROM/IDF)* | — | `0x001000` | `28 KB` | ESP32 2nd-stage bootstrap (reads `otadata` → boots `uart_boot` or `app`). |
+| **Partition Table** | *(Custom)* | — | `0x008000` | `4 KB` | Compiled from [`partitions.csv`](partitions.csv). |
+| **Credentials** | `nvs` | `data` / `nvs` | `0x009000` | `20 KB` | AES-128-CTR encrypted Wi-Fi & Broker IP (preserved across app updates). |
+| **Boot Selector** | `otadata` | `data` / `ota` | `0x00E000` | `8 KB` | Erased (`0xFF`) → boots `uart_boot`; set after validation → boots `app`. |
+| **Bootloader Region** | `uart_boot` | `app` / `factory` | `0x010000` | `512 KB` | Minimal custom UART bootloader (`bootloader/bootloader.ino`). |
+| **Application Region** | `app` | `app` / `ota_0` | `0x090000` | `2048 KB` | Flashed application firmware (`MQTT/MQTT.ino` or `test_app/test_app.ino`). |
+| **Validation Metadata** | `boot_meta` | `data` / `0x40` | `0x290000` | `64 KB` | CRC-32-protected `BootMetadata` (size, CRC-32, SHA-256, version, valid flag). |
+
+### UART Packet Frame Format (`115200` baud, 8N1)
+
+```text
++--------+--------+--------+----------+----------+----------------------+-----------+
+| SYNC0  | SYNC1  |  TYPE  |   SEQ    |   LEN    |       PAYLOAD        |   CRC32   |
+|  0xAA  |  0x55  |  1 B   | 2 B (LE) | 2 B (LE) |    0 .. 1024 bytes   |  4 B (LE) |
++--------+--------+--------+----------+----------+----------------------+-----------+
+                  |<------------ IEEE 802.3 CRC-32 coverage ----------->|
+```
+
+- **Commands:** `CMD_PING (0x01)` → `RESP_PONG (0x81)`, `CMD_BEGIN (0x02)` → `RESP_ACK (0x80)`, `CMD_DATA (0x03)` → `RESP_ACK`/`RESP_NAK (0x8F)`, `CMD_END (0x04)` → `RESP_ACK` + `VerifyResultPayload`, `CMD_BOOT (0x05)` → `RESP_ACK` + `esp_restart()`, `CMD_ABORT (0x06)`, `CMD_GET_INFO (0x07)` → `RESP_INFO (0x82)`.
+
+### Boot Sequence (`uart_boot` ↔ `app`)
+
+```mermaid
+flowchart TD
+    PWR(["Power On / Reset"]) --> ROM["1. Silicon ROM Bootloader\n(Hardwired inside ESP32 chip)\nLoads 0x001000 from Flash"]
+    ROM --> STG2["2. ESP32 Stage-2 Bootstrap (0x001000)\nReads Partition Table (0x008000)\nand otadata (0x00E000)"]
+    STG2 --> CHK_OTA{"What does otadata\npoint to?"}
+
+    CHK_OTA -- "Points to app (ota_0)" --> RUN_APP["Maps 0x090000 via MMU\nExecutes Application\n(MQTT.ino or test_app.ino)"]
+    CHK_OTA -- "Blank (0xFF) / factory" --> RUN_BL["Maps 0x010000 via MMU\nExecutes uart_boot\n(bootloader/bootloader.ino)"]
+
+    RUN_BL --> VAL_START["Reads boot_meta (0x290000)\nRe-verifies app flash:\nMagic 0xE9 + CRC-32 + SHA-256"]
+    VAL_START --> CHK_BTN{"GPIO 0 held LOW\nOR app invalid?"}
+
+    CHK_BTN -- "YES" --> STAY["Stay in UART Update Mode\nindefinitely (LED blinks 500 ms)\nWait for Python CMD_PING"]
+    CHK_BTN -- "NO (Valid app exists)" --> WAIT5["5-second Auto-Boot Window\n(LED blinks fast 150 ms)\nListen for CMD_PING or GPIO 0"]
+
+    WAIT5 --> PING_IN{"Did Python send\nCMD_PING in 5s?"}
+    PING_IN -- "YES" --> STAY
+    PING_IN -- "NO (5s expired)" --> SET_APP["Set otadata -> app (0x090000)\ncall esp_restart()"]
+    SET_APP --> PWR
+
+    RUN_APP --> TRIGGER{"User/Python sends BOOTLOAD\nOR holds GPIO 0 for 2s?"}
+    TRIGGER -- "YES" --> SET_FAC["Set otadata -> factory (0xFF)\ncall esp_restart()"]
+    SET_FAC --> PWR
+    TRIGGER -- "NO" --> LOOP["Normal Application Operation\n(Wi-Fi + mTLS + LED + GPIO Probe)"]
+```
+
+> See [`DOCUMENTATION.md`](DOCUMENTATION.md) for the full UART packet transfer sequence diagram, encrypted NVS flow, mTLS handshake/ACL diagram, GPIO debounce state machine, and `MQTT.ino` runtime lifecycle.
+
+---
+
+## Retained `v3` Security & Hardware Features
+
+- **Full Mutual TLS (`mTLS`) Authentication & Per-CN ACLs:** Mosquitto enforces `require_certificate true`, `use_identity_as_username true`, and least-privilege topic ACLs in [`mosquitto/aclfile`](mosquitto/aclfile).
+- **Passwordless MQTT & Streamlined Encrypted NVS:** ESP32 authenticates via `CLIENT_CERT`/`CLIENT_KEY` (gitignored `MQTT/client_cert.h`) with 3-field encrypted NVS (`WiFi SSID`, `WiFi Password`, `Broker IP`).
+- **Active 3-Pin GPIO Integrity Monitoring (`led/integrity`) & `PRODUCTION_MODE`:** 4-step ~`2.5 ms` probe with 3-sample debouncing and compile-time Production/Development logging control.
 
 ---
 
@@ -175,20 +239,34 @@ Configured at the top of [`MQTT/MQTT.ino`](MQTT/MQTT.ino):
 
 ```text
 .
+├── partitions.csv              # Custom 4 MB partition table (separate uart_boot, app & boot_meta regions)
+├── bootloader/
+│   ├── bootloader.ino          # Minimal custom UART bootloader (factory @ 0x10000)
+│   ├── protocol.h              # Binary packet protocol, CRC-32 & BootMetadata struct
+│   └── partitions.csv          # Partition table copy for Arduino builds
 ├── MQTT/
-│   ├── MQTT.ino                # ESP32 mTLS subscriber, LED controller, GPIO integrity monitor & Prod/Dev modes
+│   ├── MQTT.ino                # Main v4 app: mTLS LED controller, GPIO monitor, Prod/Dev modes & BOOTLOAD entry
 │   ├── nvs_creds.h             # Hardened AES-128-CTR encrypted NVS helper (Wi-Fi + Broker IP)
 │   ├── ca_cert.h               # Root CA certificate header (auto-updated by generate_certs.sh)
 │   ├── client_cert.h.example   # Safe template for gitignored MQTT/client_cert.h (CLIENT_CERT + CLIENT_KEY)
-│   └── diagram.json            # Wokwi breadboard wiring diagram
+│   ├── diagram.json            # Wokwi breadboard wiring diagram
+│   └── partitions.csv          # Partition table copy for Arduino builds
+├── test_app/
+│   ├── test_app.ino            # Lightweight sample app for testing UART flashing & app switching
+│   └── partitions.csv          # Partition table copy for Arduino builds
+├── tools/
+│   ├── uart_flasher.py         # Python packet-based UART firmware flasher & verifier
+│   ├── build_and_install.sh    # Build helper & one-time USB-UART bootloader installer
+│   └── requirements.txt        # Python dependencies (pyserial)
 ├── mosquitto/
 │   ├── mosquitto.conf          # Mosquitto mTLS broker config (port 8883 + CN identity + ACL)
 │   ├── aclfile                 # Per-certificate-CN least-privilege topic ACLs
-│   └── generate_certs.sh       # Generates Root CA + Server + ESP32 + MQTTX mTLS certs & headers
+│   ├── generate_certs.sh       # Generates Root CA + Server + ESP32 + MQTTX mTLS certs & headers
+│   └── start_broker.sh         # Starts Mosquitto from mosquitto/ directory
 ├── wowki_diagram.png           # Wokwi breadboard circuit diagram
 ├── PROJECT_OVERVIEW.md         # High-level project evolution & version matrix
-├── MASTER_DOCUMENTATION.md     # Master engineering documentation across v1 → v3
-├── DOCUMENTATION.md            # Extensive v3 technical documentation
+├── MASTER_DOCUMENTATION.md     # Master engineering documentation across v1 → v4
+├── DOCUMENTATION.md            # Extensive v4 technical documentation
 └── README.md                   # Project README
 ```
 
@@ -197,26 +275,48 @@ Configured at the top of [`MQTT/MQTT.ino`](MQTT/MQTT.ino):
 ## Step-by-Step Setup
 
 ### 1. Prerequisites
-- **Broker Host (Linux):** `mosquitto` + `openssl` (e.g., `sudo pacman -S mosquitto openssl` on Arch Linux) + **MQTTX**
-- **Arduino IDE:** `esp32` board package + **PubSubClient** library
+- **Host (Linux):** `mosquitto`, `openssl`, `arduino-cli` (`esp32:esp32` core + `PubSubClient`), `esptool`, `python3` + `pyserial` (`pip install -r tools/requirements.txt`), and **MQTTX**
 
 ### 2. Generate mTLS Certificates & Start Mosquitto
 ```bash
 cd mosquitto
 ./generate_certs.sh <BROKER_LAN_IP>
 # Open port 8883/tcp in UFW/firewalld if active
-mosquitto -c mosquitto.conf -v
+./start_broker.sh
 ```
 `generate_certs.sh` automatically generates the Root CA, server cert, ESP32 client cert (`CN=esp32-led-subscriber`), and MQTTX client cert (`CN=mqttx-controller`), writes `MQTT/ca_cert.h` and gitignored `MQTT/client_cert.h`, locks key & `aclfile` permissions (`chmod 600`), and verifies all certificate chains and X.509 purposes.
 
-### 3. Wire Circuit, Upload & Provision ESP32
-1. With USB disconnected, wire the 3-pin sensing circuit per the **Wiring Diagram** above.
-2. Open [`MQTT/MQTT.ino`](MQTT/MQTT.ino) in Arduino IDE *(make sure you ran `./generate_certs.sh` first so `MQTT/client_cert.h` exists)*.
-   - *(Recommended for first-time bench calibration: temporarily set `#define PRODUCTION_MODE 0` to view `HW probe (mV)` readings, then switch back to `1` for deployment.)*
-3. Upload to the ESP32 and open Serial Monitor at **`115200` baud** with **Newline** (or **Both NL & CR**).
-4. Press **Enter** (or send `START`) and enter the **3** network settings (`WiFi SSID`, `WiFi Password`, `Mosquitto Broker IP`). Type `RESTART` at any step to start over, or `RESET` anytime at runtime to wipe NVS.
+### 3. Build & One-Time Bootloader Install (No JTAG Required)
+```bash
+# Compile bootloader, sample test_app, and main MQTT application
+./tools/build_and_install.sh build-all
 
-### 4. Configure MQTTX (mTLS)
+# One-time USB-UART install of ESP32 stage-2 + custom partition table + minimal UART bootloader
+./tools/build_and_install.sh install-bootloader /dev/ttyUSB0
+```
+This flashes the minimal bootloader into the dedicated `uart_boot` (`factory @ 0x10000`) region while leaving `nvs` (`0x9000`) intact. After this one-time step, all application flashing happens over UART via Python—no JTAG or `esptool` required.
+
+### 4. Flash Applications Over UART Using Python (`tools/uart_flasher.py`)
+```bash
+# Inspect bootloader memory regions & stored application metadata
+python3 tools/uart_flasher.py --port /dev/ttyUSB0 --info
+
+# Flash the lightweight test_app (with optional CRC fault-injection test) and monitor boot
+python3 tools/uart_flasher.py --port /dev/ttyUSB0 \
+  --firmware build/test_app/test_app.ino.bin --version test-app-v4 --monitor 5
+
+# Seamlessly switch from a running app back into the bootloader and flash the full MQTT app
+python3 tools/uart_flasher.py --port /dev/ttyUSB0 \
+  --firmware build/MQTT/MQTT.ino.bin --version mqtt-v4-mtls --monitor 6
+```
+`uart_flasher.py` automatically sends `BOOTLOAD` if a `v4` app is already running, handshakes with the bootloader (`CMD_PING`/`RESP_PONG`), transfers the binary in `1024`-byte CRC-32-protected UART packets with automatic ARQ retries, runs on-device flash read-back CRC-32 + SHA-256 + ESP32 image validation (`CMD_END`), and executes the validated application (`CMD_BOOT`).
+
+### 5. Wire Circuit & Provision ESP32 NVS
+1. With USB disconnected, wire the 3-pin sensing circuit per the **Wiring Diagram** above.
+2. Open Serial Monitor at **`115200` baud** with **Newline** (or **Both NL & CR**) when running `MQTT/MQTT.ino`.
+3. Press **Enter** (or send `START`) and enter the **3** network settings (`WiFi SSID`, `WiFi Password`, `Mosquitto Broker IP`). Type `RESTART` at any step to start over, `RESET` anytime to wipe NVS, or `BOOTLOAD` (or hold the `BOOT` button `GPIO 0` for 2 s) to enter the UART bootloader.
+
+### 6. Configure MQTTX (mTLS)
 
 | Setting | Value |
 | :--- | :--- |
@@ -234,7 +334,7 @@ mosquitto -c mosquitto.conf -v
 ## Hardware & mTLS Verification Checklist
 
 1. **mTLS & ACL Enforcement:** Verify connecting without `--cert`/`--key` is rejected at the TLS layer (`peer did not return a certificate`), and attempting to publish to `led/integrity` using `mqttx.crt` is denied by `mosquitto/aclfile`.
-2. **Calibration (`PRODUCTION_MODE 0`):** Subscribe to `led/status` and `led/integrity` via MQTTX (with `mqttx.crt`/`mqttx.key`) and verify `HW probe (mV)` shows `offSink < 150`, `onSink ~480–630`, `onFloat ~1450–1750`, `offFloat < 150`, and `led/integrity` receives retained `OK: GPIO connections healthy`.
+2. **Calibration (`PRODUCTION_MODE 0`):** Subscribe to `led/status` and `led/integrity` via MQTTX (with `mqttx.crt`/`mqttx.key`) and verify `HW probe (mV)` shows `offSink < 220`, `onSink ~480–680`, `onFloat ~1450–1750`, `offFloat < 220`, and `led/integrity` receives retained `OK: GPIO connections healthy`.
 3. **LED Control:** Publish `ON` / `OFF` to `led/control` and verify the LED holds its commanded state across periodic 5-second probes.
 4. **Reversible Fault Injection (~15 s = 3 checks per transition):**
    - Unplug LED (or `GPIO 2` / `GPIO 35` jumper) → `FAULT: open circuit or LED removed (...)` → reconnect → `OK`.

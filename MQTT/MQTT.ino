@@ -3,6 +3,8 @@
 #include <PubSubClient.h>
 #include <time.h>
 #include <esp_log.h>
+#include <esp_ota_ops.h>
+#include <esp_partition.h>
 #include "nvs_creds.h"
 #include "ca_cert.h"
 #if __has_include("client_cert.h")
@@ -37,9 +39,11 @@ constexpr const char* MQTT_STATUS_TOPIC    = "led/status";     // Publish topic 
 constexpr const char* MQTT_INTEGRITY_TOPIC = "led/integrity";  // Retained topic for hardware integrity state
 
 // Hardware pin assignments
-constexpr int LED_PIN   = 2;   // LED control output (active HIGH)
-constexpr int VGND_PIN  = 18;  // Open-drain controllable virtual GND (LOW = sink, HIGH = Hi-Z)
-constexpr int SENSE_PIN = 35;  // ADC1_CH7 input for voltage measurement and indirect current sensing
+constexpr int LED_PIN      = 2;   // LED control output (active HIGH)
+constexpr int VGND_PIN     = 18;  // Open-drain controllable virtual GND (LOW = sink, HIGH = Hi-Z)
+constexpr int SENSE_PIN    = 35;  // ADC1_CH7 input for voltage measurement and indirect current sensing
+constexpr int BOOT_BTN_PIN = 0;   // Onboard BOOT button (hold 2s or at startup to enter UART bootloader)
+constexpr unsigned long BOOT_BTN_HOLD_MS = 2000;
 
 // Configurable external resistor values (starting defaults for a standard red LED)
 constexpr float R1_OHMS = 330.0f;    // Current-limiting resistor (GPIO 2 -> LED anode)
@@ -55,7 +59,7 @@ constexpr unsigned long INTEGRITY_CHECK_INTERVAL_MS = 5000;  // Periodic runtime
 constexpr unsigned long PUBLISH_RETRY_INTERVAL_MS   = 5000;  // Minimum wait before retrying a failed MQTT publish
 
 // Configurable voltage thresholds in mV (starting calibration for R1=330, R2=220, R3=10k, red LED)
-constexpr int THRESH_OFF_MAX_MV     = 150;   // Max expected voltage when GPIO 2 = LOW
+constexpr int THRESH_OFF_MAX_MV     = 220;   // Max expected voltage when GPIO 2 = LOW (ESP32 ADC_11db 0V floor is ~142 mV)
 constexpr int THRESH_SINK_MIN_MV    = 250;   // Min expected Node S voltage during ON + sink (~480-630 mV typical)
 constexpr int THRESH_SINK_MAX_MV    = 950;   // Max expected Node S voltage during ON + sink
 constexpr int THRESH_FLOAT_MIN_MV   = 1000;  // Min expected Node S voltage during ON + Hi-Z (~1450-1750 mV typical)
@@ -233,11 +237,38 @@ void drainSerialInput() {
   }
 }
 
-// Non-blocking check for RESET typed in Serial Monitor (works with NL, CR, Both, or No line ending)
+// Switches active boot partition back to the custom UART bootloader (factory @ 0x10000) and reboots
+void enterBootloader() {
+  const esp_partition_t* factory = esp_partition_find_first(
+      ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_FACTORY, nullptr);
+  if (factory == nullptr) {
+    Serial.println("Bootloader partition not found.");
+    Serial.flush();
+    return;
+  }
+  Serial.println("\nEntering UART bootloader (factory @ 0x10000)...");
+  Serial.flush();
+  esp_ota_set_boot_partition(factory);
+  delay(100);
+  esp_restart();
+}
+
+// Non-blocking check for RESET or BOOTLOAD/UPDATE typed in Serial Monitor (and BOOT button hold)
 void checkSerialReset() {
   static char cmdBuf[32];
   static size_t cmdLen = 0;
   static unsigned long lastRxMs = 0;
+  static unsigned long bootBtnPressMs = 0;
+
+  if (digitalRead(BOOT_BTN_PIN) == LOW) {
+    if (bootBtnPressMs == 0) {
+      bootBtnPressMs = millis();
+    } else if (millis() - bootBtnPressMs >= BOOT_BTN_HOLD_MS) {
+      enterBootloader();
+    }
+  } else {
+    bootBtnPressMs = 0;
+  }
 
   auto triggerIfReset = []() {
     cmdBuf[cmdLen] = '\0';
@@ -250,6 +281,8 @@ void checkSerialReset() {
       NvsCreds::clear();
       delay(500);
       ESP.restart();
+    } else if (cmd.equalsIgnoreCase("BOOTLOAD") || cmd.equalsIgnoreCase("UPDATE")) {
+      enterBootloader();
     }
   };
 
@@ -332,6 +365,9 @@ bool readSerialField(const char* prompt, String& outValue, bool allowEmpty = fal
     Serial.flush();
 
     String line = readLineBlocking();
+    if (line.equalsIgnoreCase("BOOTLOAD") || line.equalsIgnoreCase("UPDATE")) {
+      enterBootloader();
+    }
     if (line.equalsIgnoreCase("RESTART")) {
       Serial.println("-> Restarting setup from step [1/3]...\n");
       Serial.flush();
@@ -372,20 +408,35 @@ void provisionFromSerial() {
   unsigned long lastRemindMs = millis();
   unsigned long lastPrintableMs = 0;
   bool sawPrintable = false;
+  String readyLine;
   while (true) {
+    if (digitalRead(BOOT_BTN_PIN) == LOW) {
+      enterBootloader();
+    }
     if (Serial.available()) {
       int raw = Serial.read();
       if (raw == '\r' || raw == '\n') {
+        readyLine.trim();
+        if (readyLine.equalsIgnoreCase("BOOTLOAD") || readyLine.equalsIgnoreCase("UPDATE")) {
+          enterBootloader();
+        }
         drainSerialInput();
         break;
       }
       if (raw >= 0x20 && raw <= 0x7E) {
+        if (readyLine.length() < 32) {
+          readyLine += static_cast<char>(raw);
+        }
         sawPrintable = true;
         lastPrintableMs = millis();
       }
     } else {
       unsigned long now = millis();
       if (sawPrintable && (now - lastPrintableMs >= 1500)) {
+        readyLine.trim();
+        if (readyLine.equalsIgnoreCase("BOOTLOAD") || readyLine.equalsIgnoreCase("UPDATE")) {
+          enterBootloader();
+        }
         // Also proceed if user typed START with "No line ending" selected
         Serial.println("(Note: set Serial Monitor line ending to 'Newline' or 'Both NL & CR' for the prompts below.)");
         Serial.flush();
@@ -584,9 +635,21 @@ void setup() {
 #endif
 
   Serial.begin(115200);
-  delay(1000);
+  pinMode(BOOT_BTN_PIN, INPUT_PULLUP);
+  delay(200);
+  if (digitalRead(BOOT_BTN_PIN) == LOW) {
+    enterBootloader();
+  }
+  delay(800);
   Serial.flush();
-  DEV_PRINTLN("\n=== ESP32 LED Control v3 (mTLS - Dev Mode) ===");
+  DEV_PRINTLN("\n=== ESP32 LED Control v4 (mTLS + UART Bootloader - Dev Mode) ===");
+#if !PRODUCTION_MODE
+  const esp_partition_t* running = esp_ota_get_running_partition();
+  if (running != nullptr) {
+    DEV_PRINTF("Running partition: %s @ 0x%06X (%u KB)\n",
+               running->label, running->address, running->size / 1024U);
+  }
+#endif
   Serial.flush();
 
   // Configure LED output, open-drain virtual GND, and ADC1 sensing input (no periman GPIO conflict)
