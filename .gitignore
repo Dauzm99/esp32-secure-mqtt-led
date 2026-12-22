@@ -8,6 +8,17 @@ mosquitto/certs/esp32.crt
 mosquitto/certs/mqttx.crt
 mosquitto/passwd
 MQTT/client_cert.h
+main/certs/client_cert.pem
+main/certs/client_key.pem
+
+# ESP-IDF build outputs, managed components, and generated sdkconfig
+managed_components/
+sdkconfig
+sdkconfig.old
+firmware/*/build/
+firmware/*/managed_components/
+firmware/*/sdkconfig
+firmware/*/sdkconfig.old
 
 # IDE / Editor metadata and archives
 .theia/
@@ -28,6 +39,7 @@ ESP32_COMPLETE_GUIDE.md
 ESP32_GLOSSARY.md
 V4_LIVE_TEST_SUMMARY.md
 COMMANDS_CHEATSHEET.md
+ESP_IDF_MIGRATION_EXPLAINED.md
 versions.txt
 sys_architerture.png
 nvs_tecq.png

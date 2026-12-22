@@ -1,0 +1,24 @@
+{
+  "folders": [
+    {
+      "name": "Main App (ESP-IDF mTLS LED)",
+      "path": "."
+    },
+    {
+      "name": "UART Bootloader (factory @ 0x10000)",
+      "path": "firmware/bootloader"
+    },
+    {
+      "name": "Sample Test App (app @ 0x90000)",
+      "path": "firmware/test_app"
+    }
+  ],
+  "settings": {
+    "idf.espIdfPath": "${env:HOME}/.espressif/v6.1.1/esp-idf",
+    "idf.toolsPath": "${env:HOME}/.espressif/tools",
+    "idf.port": "/dev/ttyUSB0",
+    "idf.flashType": "UART",
+    "idf.monitorBaudRate": "115200",
+    "clangd.path": "${env:HOME}/.espressif/tools/esp-clangd/esp-21.1.3_20260408/esp-clangd/bin/clangd"
+  }
+}

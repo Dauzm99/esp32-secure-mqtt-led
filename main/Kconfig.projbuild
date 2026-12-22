@@ -1,0 +1,86 @@
+menu "ESP32 Secure MQTT LED (v4 ESP-IDF)"
+
+    config APP_PRODUCTION_MODE
+        bool "Enable Production Mode (minimal Serial output)"
+        default y
+        help
+            When enabled, suppresses ESP-IDF logs, IP addresses, broker host/port,
+            MQTT payloads, and ADC telemetry on UART Serial (prints only 'Online.'
+            or 'Offline. Type RESET to reconfigure.'). Disable for Development Mode.
+
+    menu "MQTT & Mutual TLS Settings"
+        config APP_MQTT_PORT
+            int "Mosquitto MQTTS Port"
+            default 8883
+            range 1 65535
+
+        config APP_MQTT_CLIENT_ID
+            string "MQTT Client ID (must match client_cert CN & mosquitto/aclfile)"
+            default "esp32-led-subscriber"
+
+        config APP_MQTT_CONTROL_TOPIC
+            string "Subscribe Topic for LED Commands"
+            default "led/control"
+
+        config APP_MQTT_STATUS_TOPIC
+            string "Publish Topic for LED & Connection Status"
+            default "led/status"
+
+        config APP_MQTT_INTEGRITY_TOPIC
+            string "Retained Publish Topic for Hardware Integrity"
+            default "led/integrity"
+    endmenu
+
+    menu "Hardware Pins & GPIO Integrity Thresholds"
+        config APP_LED_GPIO
+            int "LED Drive GPIO (OUTPUT)"
+            default 2
+            range 0 33
+
+        config APP_VGND_GPIO
+            int "Virtual GND GPIO (OUTPUT_OPEN_DRAIN)"
+            default 18
+            range 0 33
+
+        config APP_SENSE_GPIO
+            int "ADC1 Sense GPIO (GPIO 32-39)"
+            default 35
+            range 32 39
+
+        config APP_BOOT_BTN_GPIO
+            int "BOOT Button GPIO (hold 2s to enter UART bootloader)"
+            default 0
+            range 0 39
+
+        config APP_THRESH_OFF_MAX_MV
+            int "Max expected mV when LED is LOW (clears ~142 mV ADC1 floor)"
+            default 220
+            range 150 400
+
+        config APP_THRESH_SINK_MIN_MV
+            int "Min expected Node S mV during ON + sink"
+            default 250
+            range 150 900
+
+        config APP_THRESH_SINK_MAX_MV
+            int "Max expected Node S mV during ON + sink"
+            default 950
+            range 300 2000
+
+        config APP_THRESH_FLOAT_MIN_MV
+            int "Min expected Node S mV during ON + Hi-Z"
+            default 1000
+            range 500 2400
+
+        config APP_THRESH_DELTA_MIN_MV
+            int "Min mV rise when GPIO 18 releases (onFloat - onSink)"
+            default 250
+            range 50 1500
+
+        config APP_THRESH_SHORT_FLOAT_MV
+            int "Float mV threshold indicating shorted LED"
+            default 2500
+            range 1800 3300
+    endmenu
+
+endmenu

@@ -1,0 +1,25 @@
+{
+  "idf.espIdfPath": "${env:HOME}/.espressif/v6.1.1/esp-idf",
+  "idf.toolsPath": "${env:HOME}/.espressif/tools",
+  "idf.port": "/dev/ttyUSB0",
+  "idf.flashType": "UART",
+  "idf.flashBaudRate": "460800",
+  "idf.monitorBaudRate": "115200",
+  "idf.openOcdConfigs": [
+    "interface/ftdi/esp32_devkitj_v1.cfg",
+    "target/esp32.cfg"
+  ],
+  "idf.enableStatusBar": true,
+  "idf.saveBeforeBuild": true,
+  "clangd.path": "${env:HOME}/.espressif/tools/esp-clangd/esp-21.1.3_20260408/esp-clangd/bin/clangd",
+  "clangd.arguments": [
+    "--compile-commands-dir=${workspaceFolder}/build",
+    "--background-index",
+    "--query-driver=${env:HOME}/.espressif/tools/xtensa-esp-elf/**/xtensa-esp32-elf-gcc*"
+  ],
+  "files.associations": {
+    "sdkconfig*": "properties",
+    "partitions.csv": "csv"
+  },
+  "idf.currentSetup": "/home/gmanz/.espressif/v6.1.1/esp-idf"
+}

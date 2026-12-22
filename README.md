@@ -1,12 +1,25 @@
-# ESP32 MQTT LED Control — Custom UART Bootloader, Mutual TLS (mTLS), Encrypted NVS & GPIO Health Detection (`v4`)
+# ESP32 MQTT LED Control — Native ESP-IDF `v6.1.1` Edition (`esp-idf` Branch)
 
-![Version](https://img.shields.io/badge/Version-v4-blue)
+![Version](https://img.shields.io/badge/Framework-Native%20ESP--IDF%20v6.1.1-blue)
+![IDE](https://img.shields.io/badge/IDE-Antigravity%20IDE%20%2B%20ESP--IDF%20GUI-indigo)
 ![Bootloader](https://img.shields.io/badge/Bootloader-Custom%20UART%20Packet%20Bootloader-purple)
 ![Broker](https://img.shields.io/badge/Broker-Local%20Mosquitto%20(mTLS%208883)-orange)
-![Security](https://img.shields.io/badge/Security-mTLS%201.2%2B%20%2B%20ACLs%20%2B%20Encrypted%20NVS-green)
-![Hardware](https://img.shields.io/badge/Diagnostics-GPIO%20Integrity%20Monitor-red)
+![Security](https://img.shields.io/badge/Security-mTLS%201.2%2B%20%2B%20ACLs%20%2B%20PSA%20AES--128--CTR%20NVS-green)
 
-Production-hardened ESP32 LED controller featuring a **minimal custom UART packet-based bootloader** with **strictly separated bootloader (`0x10000`) and application (`0x90000`) flash memory regions**, a **Python host firmware flasher (`tools/uart_flasher.py`)** with **CRC-32 ARQ packet transfer** and **full flash read-back CRC-32 + SHA-256 validation** (flashing without JTAG), running the `v3` **local Mosquitto Mutual TLS (`mTLS`)** controller with **AES-128-CTR encrypted NVS**, **active 3-pin GPIO connection health detection**, and **Production/Development build modes**.
+**100% Native ESP-IDF (`v6.1.1`, zero Arduino dependencies)** port of the `v4` ESP32 Secure MQTT LED Controller & Custom Minimal UART Bootloader, pre-configured for **Antigravity IDE** with the official **Espressif ESP-IDF GUI Extension (`espressif.esp-idf-extension`)** and **`esp-clangd`** IntelliSense.
+
+> Looking for the Arduino-ESP32 version? Switch to the [`main`](https://github.com/Dauzm99/esp32-secure-mqtt-led/tree/main) branch.
+
+## Antigravity IDE GUI Workflow
+
+Open this repository (or [`esp-idf.code-workspace`](esp-idf.code-workspace) for multi-project switching between Main App, UART Bootloader, and Test App) in **Antigravity IDE**:
+
+- **GUI SDK Configuration Editor (Menuconfig):** Press `Ctrl+Shift+P` → **`ESP-IDF: SDK Configuration Editor (Menuconfig)`** → open **`ESP32 Secure MQTT LED (v4 ESP-IDF)`** to toggle Production/Development mode, MQTT topics/port, GPIO pins, and ADC thresholds visually.
+- **GUI Partition Table Editor:** Press `Ctrl+Shift+P` → **`ESP-IDF: Open Partition Table Editor UI`** to edit [`partitions.csv`](partitions.csv) visually.
+- **Status Bar Controls:** One-click **Select Port (`/dev/ttyUSB0`)**, **Build**, **Flash**, **Monitor**, and **Size Analysis** buttons at the bottom of Antigravity IDE.
+- **One-Click Tasks (`Terminal` → `Run Task`):** Pre-configured in [`.vscode/tasks.json`](.vscode/tasks.json) for building all 3 targets, one-time bootloader install, Python UART packet flashing, and starting Mosquitto.
+
+> **Important (Flashing from Antigravity IDE):** Because `uart_boot` (`factory`) occupies `0x010000` (512 KB) and the main app runs from `app` (`ota_0 @ 0x090000`, 2048 KB), use the ESP-IDF toolbar **Build** button (or `ESP-IDF: Build All`) followed by **`Terminal` → `Run Task` → `UART Flash: Main mTLS MQTT App`** rather than raw `idf.py flash` on the root project (which targets `factory @ 0x10000`).
 
 ## Documentation Index
 
@@ -222,52 +235,55 @@ flowchart TD
 
 ## Compilation Modes (Production vs. Development)
 
-Configured at the top of [`MQTT/MQTT.ino`](MQTT/MQTT.ino):
+Configured visually via Antigravity IDE's **ESP-IDF Menuconfig GUI** (`ESP32 Secure MQTT LED (v4 ESP-IDF)` → `Enable Production Mode`) or in [`main/Kconfig.projbuild`](main/Kconfig.projbuild) (`CONFIG_APP_PRODUCTION_MODE`, enabled by default):
 
-```cpp
-#ifndef PRODUCTION_MODE
-#define PRODUCTION_MODE 1   // 1 = Production (minimal Serial), 0 = Development (full debug logs)
-#endif
-```
-
-- **Production Mode (`PRODUCTION_MODE 1`, default):** Suppresses ESP-IDF internal logs (`esp_log_level_set("*", ESP_LOG_NONE)`), IP address, broker host/port, topic names, payloads, and ADC telemetry on USB Serial Monitor—printing only `Online.` (or `Offline. Type RESET to reconfigure.`). First-boot NVS provisioning, runtime `RESET`, and encrypted MQTT telemetry remain fully active.
-- **Development Mode (`PRODUCTION_MODE 0`):** Prints full Wi-Fi/NTP/TLS progress, `tlsClient.lastError()` diagnostics, incoming commands, and `HW probe (mV)` readings with estimated `I_LED`. Credentials are **never** printed in either mode.
+- **Production Mode (`CONFIG_APP_PRODUCTION_MODE=y`, default):** Suppresses ESP-IDF internal logs (`esp_log_level_set("*", ESP_LOG_NONE)`), IP address, broker host/port, topic names, payloads, and ADC telemetry on USB Serial Monitor—printing only `Online.` (or `Offline. Type RESET to reconfigure.`). First-boot NVS provisioning, runtime `RESET`, `BOOTLOAD`, and encrypted MQTT telemetry remain fully active.
+- **Development Mode (`CONFIG_APP_PRODUCTION_MODE=n`):** Prints running partition (`app @ 0x090000`), Wi-Fi/NTP/mTLS status, incoming commands, and `HW probe (mV)` readings with estimated `I_LED`. Credentials are **never** printed in either mode.
 
 ---
 
-## Project Structure
+## Project Structure (`esp-idf` Branch)
 
 ```text
 .
-├── partitions.csv              # Custom 4 MB partition table (separate uart_boot, app & boot_meta regions)
-├── bootloader/
-│   ├── bootloader.ino          # Minimal custom UART bootloader (factory @ 0x10000)
-│   ├── protocol.h              # Binary packet protocol, CRC-32 & BootMetadata struct
-│   └── partitions.csv          # Partition table copy for Arduino builds
-├── MQTT/
-│   ├── MQTT.ino                # Main v4 app: mTLS LED controller, GPIO monitor, Prod/Dev modes & BOOTLOAD entry
-│   ├── nvs_creds.h             # Hardened AES-128-CTR encrypted NVS helper (Wi-Fi + Broker IP)
-│   ├── ca_cert.h               # Root CA certificate header (auto-updated by generate_certs.sh)
-│   ├── client_cert.h.example   # Safe template for gitignored MQTT/client_cert.h (CLIENT_CERT + CLIENT_KEY)
-│   ├── diagram.json            # Wokwi breadboard wiring diagram
-│   └── partitions.csv          # Partition table copy for Arduino builds
-├── test_app/
-│   ├── test_app.ino            # Lightweight sample app for testing UART flashing & app switching
-│   └── partitions.csv          # Partition table copy for Arduino builds
+├── CMakeLists.txt                       # Root ESP-IDF project (Main mTLS MQTT LED App)
+├── sdkconfig.defaults                   # 4 MB flash, custom partitions.csv, mTLS defaults
+├── partitions.csv                       # Custom 4 MB partition table (uart_boot, app, boot_meta)
+├── esp-idf.code-workspace               # Multi-root Antigravity IDE workspace (all 3 ESP-IDF apps)
+├── .vscode/
+│   ├── settings.json                    # ESP-IDF v6.1.1 + esp-clangd configuration
+│   ├── extensions.json                  # Recommends espressif.esp-idf-extension & vscode-clangd
+│   └── tasks.json                       # One-click GUI build/install/UART-flash/broker tasks
+├── components/
+│   └── boot_protocol/                   # Shared ESP-IDF component (binary UART frame + CRC-32)
+├── main/
+│   ├── CMakeLists.txt                   # Embeds mTLS PEM certs via EMBED_TXTFILES
+│   ├── idf_component.yml                # Pulls official espressif/mqtt (^1.0.0)
+│   ├── Kconfig.projbuild                # Antigravity IDE Menuconfig GUI options
+│   ├── app_main.c                       # Wi-Fi, NTP, mTLS MQTT client, LED & main loop
+│   ├── nvs_creds.c / .h                 # TF-PSA-Crypto AES-128-CTR encrypted NVS (eFuse MAC key)
+│   ├── gpio_integrity.c / .h            # ADC1 oneshot + line-fitting calibration + 4-step probe
+│   ├── serial_console.c / .h            # Non-blocking UART0 console (START/RESTART/RESET/BOOTLOAD)
+│   └── certs/                           # ca_cert.pem + gitignored client_cert.pem / client_key.pem
+├── firmware/
+│   ├── bootloader/                      # Native ESP-IDF minimal UART bootloader (factory @ 0x10000)
+│   └── test_app/                        # Native ESP-IDF sample test app (app @ 0x90000)
 ├── tools/
-│   ├── uart_flasher.py         # Python packet-based UART firmware flasher & verifier
-│   ├── build_and_install.sh    # Build helper & one-time USB-UART bootloader installer
-│   └── requirements.txt        # Python dependencies (pyserial)
+│   ├── idf_build_and_install.sh         # Builds all 3 ESP-IDF targets & installs bootloader (no JTAG)
+│   ├── uart_flasher.py                  # Python packet-based UART firmware flasher & verifier
+│   └── requirements.txt                 # Python dependencies (pyserial)
+├── hardware/
+│   └── diagram.json                     # Wokwi 3-pin breadboard wiring diagram
 ├── mosquitto/
-│   ├── mosquitto.conf          # Mosquitto mTLS broker config (port 8883 + CN identity + ACL)
-│   ├── aclfile                 # Per-certificate-CN least-privilege topic ACLs
-│   ├── generate_certs.sh       # Generates Root CA + Server + ESP32 + MQTTX mTLS certs & headers
-│   └── start_broker.sh         # Starts Mosquitto from mosquitto/ directory
-├── wowki_diagram.png           # Wokwi breadboard circuit diagram
-├── PROJECT_OVERVIEW.md         # High-level project evolution & version matrix
-├── MASTER_DOCUMENTATION.md     # Master engineering documentation across v1 → v4
-├── DOCUMENTATION.md            # Extensive v4 technical documentation
-└── README.md                   # Project README
+│   ├── mosquitto.conf                   # Mosquitto mTLS broker config (port 8883 + CN identity + ACL)
+│   ├── aclfile                          # Per-certificate-CN least-privilege topic ACLs
+│   ├── generate_certs.sh                # Generates 4-cert mTLS PKI & exports PEMs to main/certs/
+│   └── start_broker.sh                  # Starts Mosquitto from mosquitto/ directory
+├── wowki_diagram.png                    # Wokwi breadboard circuit diagram
+├── PROJECT_OVERVIEW.md                  # High-level project evolution & version matrix
+├── MASTER_DOCUMENTATION.md              # Master engineering documentation across v1 → v4
+├── DOCUMENTATION.md                     # Detailed technical documentation
+└── README.md                            # Project README
 ```
 
 ---
@@ -275,7 +291,7 @@ Configured at the top of [`MQTT/MQTT.ino`](MQTT/MQTT.ino):
 ## Step-by-Step Setup
 
 ### 1. Prerequisites
-- **Host (Linux):** `mosquitto`, `openssl`, `arduino-cli` (`esp32:esp32` core + `PubSubClient`), `esptool`, `python3` + `pyserial` (`pip install -r tools/requirements.txt`), and **MQTTX**
+- **Host (Linux):** **ESP-IDF `v6.1.1`** (installed via EIM at `~/.espressif/v6.1.1/esp-idf`), **Antigravity IDE** with **`espressif.esp-idf-extension`** + **`llvm-vs-code-extensions.vscode-clangd`**, `mosquitto`, `openssl`, `python3` + `pyserial` (`pip install -r tools/requirements.txt`), and **MQTTX**
 
 ### 2. Generate mTLS Certificates & Start Mosquitto
 ```bash
@@ -284,30 +300,30 @@ cd mosquitto
 # Open port 8883/tcp in UFW/firewalld if active
 ./start_broker.sh
 ```
-`generate_certs.sh` automatically generates the Root CA, server cert, ESP32 client cert (`CN=esp32-led-subscriber`), and MQTTX client cert (`CN=mqttx-controller`), writes `MQTT/ca_cert.h` and gitignored `MQTT/client_cert.h`, locks key & `aclfile` permissions (`chmod 600`), and verifies all certificate chains and X.509 purposes.
+`generate_certs.sh` generates the Root CA, server cert, ESP32 client cert (`CN=esp32-led-subscriber`), and MQTTX client cert (`CN=mqttx-controller`), exports `main/certs/ca_cert.pem` and gitignored `main/certs/client_cert.pem` + `main/certs/client_key.pem`, locks private keys (`chmod 600`), and verifies all certificate chains and X.509 purposes.
 
-### 3. Build & One-Time Bootloader Install (No JTAG Required)
+### 3. Build All ESP-IDF Targets & One-Time Bootloader Install (No JTAG)
 ```bash
-# Compile bootloader, sample test_app, and main MQTT application
-./tools/build_and_install.sh build-all
+# Compile native ESP-IDF uart_boot, test_app, and main MQTT application
+./tools/idf_build_and_install.sh build-all
 
-# One-time USB-UART install of ESP32 stage-2 + custom partition table + minimal UART bootloader
-./tools/build_and_install.sh install-bootloader /dev/ttyUSB0
+# One-time USB-UART install of ESP-IDF stage-2 + custom partition table + minimal UART bootloader
+./tools/idf_build_and_install.sh install-bootloader /dev/ttyUSB0
 ```
-This flashes the minimal bootloader into the dedicated `uart_boot` (`factory @ 0x10000`) region while leaving `nvs` (`0x9000`) intact. After this one-time step, all application flashing happens over UART via Python—no JTAG or `esptool` required.
+*(Or trigger both directly inside Antigravity IDE via `Terminal` → `Run Task`!)*
 
 ### 4. Flash Applications Over UART Using Python (`tools/uart_flasher.py`)
 ```bash
 # Inspect bootloader memory regions & stored application metadata
 python3 tools/uart_flasher.py --port /dev/ttyUSB0 --info
 
-# Flash the lightweight test_app (with optional CRC fault-injection test) and monitor boot
+# Flash the lightweight native ESP-IDF test_app and monitor boot
 python3 tools/uart_flasher.py --port /dev/ttyUSB0 \
-  --firmware build/test_app/test_app.ino.bin --version test-app-v4 --monitor 5
+  --firmware firmware/test_app/build/esp32_test_app.bin --version test-app-idf --monitor 6
 
-# Seamlessly switch from a running app back into the bootloader and flash the full MQTT app
+# Seamlessly switch back into the bootloader and flash the main native ESP-IDF MQTT app
 python3 tools/uart_flasher.py --port /dev/ttyUSB0 \
-  --firmware build/MQTT/MQTT.ino.bin --version mqtt-v4-mtls --monitor 6
+  --firmware build/esp32_secure_mqtt_led.bin --version mqtt-v4-idf --monitor 10
 ```
 `uart_flasher.py` automatically sends `BOOTLOAD` if a `v4` app is already running, handshakes with the bootloader (`CMD_PING`/`RESP_PONG`), transfers the binary in `1024`-byte CRC-32-protected UART packets with automatic ARQ retries, runs on-device flash read-back CRC-32 + SHA-256 + ESP32 image validation (`CMD_END`), and executes the validated application (`CMD_BOOT`).
 

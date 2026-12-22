@@ -1,0 +1,70 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "ESP-IDF: Build All (Bootloader + Main App + Test App)",
+      "type": "shell",
+      "command": "./tools/idf_build_and_install.sh build-all",
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      },
+      "presentation": {
+        "reveal": "always",
+        "panel": "shared"
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "ESP-IDF: One-Time Install UART Bootloader (/dev/ttyUSB0)",
+      "type": "shell",
+      "command": "./tools/idf_build_and_install.sh install-bootloader /dev/ttyUSB0",
+      "presentation": {
+        "reveal": "always",
+        "panel": "shared"
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "UART Flash: Main mTLS MQTT App",
+      "type": "shell",
+      "command": "python3 tools/uart_flasher.py --port /dev/ttyUSB0 --firmware build/esp32_secure_mqtt_led.bin --version mqtt-v4-idf --monitor 10",
+      "presentation": {
+        "reveal": "always",
+        "panel": "shared"
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "UART Flash: Sample Test App (with CRC Retry Test)",
+      "type": "shell",
+      "command": "python3 tools/uart_flasher.py --port /dev/ttyUSB0 --firmware firmware/test_app/build/esp32_test_app.bin --version test-app-idf --inject-crc-fault 5 --monitor 6",
+      "presentation": {
+        "reveal": "always",
+        "panel": "shared"
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "UART Bootloader: Query Memory Map & App Info",
+      "type": "shell",
+      "command": "python3 tools/uart_flasher.py --port /dev/ttyUSB0 --info --boot",
+      "presentation": {
+        "reveal": "always",
+        "panel": "shared"
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "Mosquitto: Start Local mTLS Broker",
+      "type": "shell",
+      "command": "./mosquitto/start_broker.sh",
+      "isBackground": true,
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated"
+      },
+      "problemMatcher": []
+    }
+  ]
+}
