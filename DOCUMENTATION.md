@@ -2,7 +2,7 @@
 
 ## 1. Overview
 
-**Version 4.1 (`v4.1` on the `esp-idf` branch)** upgrades the native ESP-IDF `v6.1.1` firmware architecture with **two symmetric application partitions (`app_0` and `app_1`)** in a **RAID-1 / backup-style round-robin** configuration, **probation self-test confirmation**, **automatic crash rollback**, and **instant manual rollback**:
+**Version 4.1 (`v4.1` — Native ESP-IDF `v6.1.1`)** upgrades the firmware architecture with **two symmetric application partitions (`app_0` and `app_1`)** in a **RAID-1 / backup-style round-robin** configuration, **probation self-test confirmation**, **automatic crash rollback**, and **instant manual rollback**:
 
 1. **Minimal Custom A/B UART Bootloader (`firmware/bootloader/main/bootloader_main.c`):** Self-contained, zero-Wi-Fi/zero-TLS bootloader (`~186 KB`, `v4.1-ab-1.0`) installed once via USB-UART (no JTAG) into `uart_boot` (`factory @ 0x010000`, `384 KB`).
 2. **Dual-Slot A/B Round-Robin Partition Table (`partitions.csv`):** Isolates `nvs` (`0x009000`, `20 KB`), `otadata` (`0x00E000`, `8 KB`), `uart_boot` (`0x010000`, `384 KB`), **`app_0` (`ota_0 @ 0x070000`, `1728 KB`)**, **`app_1` (`ota_1 @ 0x220000`, `1728 KB`)**, and `boot_meta` (`0x3D0000`, `64 KB`). Every firmware update writes exclusively to the **inactive** slot (`last_good_slot ^ 1`), leaving the confirmed working firmware untouched as a hot backup.
@@ -153,7 +153,7 @@ flowchart TD
 
 ---
 
-## 3. Directory & File Structure (`esp-idf` Branch — `v4.1`)
+## 3. Directory & File Structure (`v4.1` — Native ESP-IDF)
 
 ```text
 .

@@ -8,7 +8,7 @@
 
 **100% Native ESP-IDF (`v6.1.1`, zero Arduino dependencies)** `v4.1` ESP32 Secure MQTT LED Controller featuring a **dual-slot A/B round-robin UART bootloader (`app_0` / `app_1`) with RAID-1-style backup preservation, automatic crash rollback, and manual rollback**, pre-configured for **Antigravity IDE** with the official **Espressif ESP-IDF GUI Extension (`espressif.esp-idf-extension`)** and **`esp-clangd`** IntelliSense.
 
-> Looking for the Arduino-ESP32 `v4` version? Switch to the [`main`](https://github.com/Dauzm99/esp32-secure-mqtt-led/tree/main) branch.
+> Looking for the Arduino-ESP32 `v4` version? Switch to the [`v4`](https://github.com/Dauzm99/esp32-secure-mqtt-led/tree/v4) tag.
 
 ## Antigravity IDE GUI Workflow
 
@@ -25,15 +25,15 @@ Open this repository (or [`esp-idf.code-workspace`](esp-idf.code-workspace) for 
 
 | Document | Description |
 | :--- | :--- |
-| **[Project Overview](PROJECT_OVERVIEW.md)** | High-level project evolution (`v1` → `v4`), version summaries, and feature comparison matrix. |
-| **[Master Documentation](MASTER_DOCUMENTATION.md)** | End-to-end engineering documentation and milestone index across releases. |
+| **[Project Overview](PROJECT_OVERVIEW.md)** | High-level project evolution (`v1` → `v4.1`), version summaries, and feature comparison matrix. |
+| **[Master Documentation](MASTER_DOCUMENTATION.md)** | End-to-end engineering documentation and milestone index across releases (`v1` → `v4.1`). |
 | **[`v4.1` Technical Documentation](DOCUMENTATION.md)** | Detailed A/B bootloader memory map, UART packet protocol v2, crash-rollback state machine, mTLS PKI & ACLs, electrical circuit analysis, and NVS design. |
 
 ---
 
 ## Project Evolution (`v1` → `v4.1`)
 
-This repository tracks the incremental progression from a basic public-cloud MQTT subscriber (`v1`) to a locally hosted, **Mutual TLS (mTLS)** authenticated, hardware-fault-detecting IoT node (`v3`), a **custom minimal UART bootloader (`v4`)**, and now **`v4.1` A/B dual-slot round-robin firmware updates with automatic & manual rollback** on native ESP-IDF `v6.1.1`. Previous milestones are preserved via Git tags ([`v1`](https://github.com/Dauzm99/esp32-secure-mqtt-led/tree/v1), [`v1.1`](https://github.com/Dauzm99/esp32-secure-mqtt-led/tree/v1.1), [`v2`](https://github.com/Dauzm99/esp32-secure-mqtt-led/tree/v2), [`v2.1`](https://github.com/Dauzm99/esp32-secure-mqtt-led/tree/v2.1), [`v3`](https://github.com/Dauzm99/esp32-secure-mqtt-led/tree/v3)).
+This repository tracks the incremental progression from a basic public-cloud MQTT subscriber (`v1`) to a locally hosted, **Mutual TLS (mTLS)** authenticated, hardware-fault-detecting IoT node (`v3`), a **custom minimal UART bootloader (`v4`)**, and now **`v4.1` A/B dual-slot round-robin firmware updates with automatic & manual rollback** on native ESP-IDF `v6.1.1`. Previous milestones are preserved via Git tags ([`v1`](https://github.com/Dauzm99/esp32-secure-mqtt-led/tree/v1), [`v1.1`](https://github.com/Dauzm99/esp32-secure-mqtt-led/tree/v1.1), [`v2`](https://github.com/Dauzm99/esp32-secure-mqtt-led/tree/v2), [`v2.1`](https://github.com/Dauzm99/esp32-secure-mqtt-led/tree/v2.1), [`v3`](https://github.com/Dauzm99/esp32-secure-mqtt-led/tree/v3), [`v4`](https://github.com/Dauzm99/esp32-secure-mqtt-led/tree/v4)).
 
 ```mermaid
 flowchart LR
@@ -43,14 +43,14 @@ flowchart LR
     V21["v2.1\n3-Pin GPIO Health Circuit\nRetained led/integrity\nProd / Dev Build Modes"]
     V3["v3\nFull Mutual TLS (mTLS)\nX.509 Client Certs + CN Identity\nPer-CN Topic ACLs"]
     V4["v4\nCustom UART Bootloader\nSeparate Boot/App Regions\nPython Packet Flasher"]
-    V41["v4.1 (esp-idf)\nA/B Round-Robin Slots\nBackup Preservation\nAuto & Manual Rollback"]
+    V41["v4.1 (Native ESP-IDF)\nA/B Round-Robin Slots\nBackup Preservation\nAuto & Manual Rollback"]
 
     V1 --> V11 --> V2 --> V21 --> V3 --> V4 --> V41
 ```
 
 ### Feature Comparison Matrix
 
-| Capability | `v1` | `v1.1` | `v2` | `v2.1` | `v3` | `v4` | `v4.1` (`esp-idf`) |
+| Capability | `v1` | `v1.1` | `v2` | `v2.1` | `v3` | `v4` | `v4.1` |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **MQTT Broker** | Public EMQX | Public EMQX | Local Mosquitto | Local Mosquitto | Local Mosquitto | Local Mosquitto | Local Mosquitto |
 | **Transport & Port** | Plain TCP (`1883`) | Plain TCP (`1883`) | TLS 1.2+ (`8883`) | TLS 1.2+ (`8883`) | Mutual TLS 1.2+ (`8883`) | Mutual TLS 1.2+ (`8883`) | Mutual TLS 1.2+ (`8883`) |
@@ -244,7 +244,7 @@ Configured visually via Antigravity IDE's **ESP-IDF Menuconfig GUI** (`ESP32 Sec
 
 ---
 
-## Project Structure (`esp-idf` Branch — `v4.1`)
+## Project Structure (`v4.1` — Native ESP-IDF)
 
 ```text
 .

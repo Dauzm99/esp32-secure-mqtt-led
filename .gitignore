@@ -42,6 +42,11 @@ ESP32_GLOSSARY.md
 V4_LIVE_TEST_SUMMARY.md
 COMMANDS_CHEATSHEET.md
 ESP_IDF_MIGRATION_EXPLAINED.md
+Meeting_Notes_ESP32 Bootloader_Firmware Management.md
+V4_1_BEGINNERS_GUIDE.md
+V4_1_Changes_minidocs.md
+V4_BOOTLOADER_AND_V4_1_ROLLBACK_GUIDE.md
+mermaid-diagram.png
 versions.txt
 sys_architerture.png
 nvs_tecq.png
