@@ -16,12 +16,14 @@ managed_components/
 sdkconfig
 sdkconfig.old
 firmware/*/build/
+firmware/*/build_crash_test/
 firmware/*/managed_components/
 firmware/*/sdkconfig
 firmware/*/sdkconfig.old
 
 # IDE / Editor metadata and archives
 .theia/
+.obsidian/
 *.zip
 
 # Locally exported release packages and compiled build artifacts

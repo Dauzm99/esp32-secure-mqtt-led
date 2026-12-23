@@ -28,4 +28,5 @@ idf_component_register(
         esp_timer
         mbedtls
         mqtt
+        boot_protocol
 )

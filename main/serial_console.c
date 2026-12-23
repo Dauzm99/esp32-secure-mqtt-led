@@ -17,6 +17,8 @@
 #include "freertos/task.h"
 #include "sdkconfig.h"
 
+#include "boot_meta.h"
+
 #define CONSOLE_UART_NUM UART_NUM_0
 #define BOOT_BTN_HOLD_MS 2000ULL
 
@@ -104,6 +106,16 @@ static void handle_runtime_cmd(char *cmd)
         esp_restart();
     } else if (strcasecmp(cmd, "BOOTLOAD") == 0 || strcasecmp(cmd, "UPDATE") == 0) {
         serial_console_enter_bootloader();
+    } else if (strcasecmp(cmd, "ROLLBACK") == 0) {
+        if (boot_meta_request_manual_rollback()) {
+            printf("\r\nRolling back to backup A/B slot...\r\n");
+            fflush(stdout);
+            vTaskDelay(pdMS_TO_TICKS(150));
+            esp_restart();
+        } else {
+            printf("\r\nNo valid backup A/B slot available for rollback.\r\n");
+            fflush(stdout);
+        }
     }
 }
 

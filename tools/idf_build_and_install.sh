@@ -35,9 +35,31 @@ build_project() {
   echo "==> Building ESP-IDF project: $label ($proj_dir)..."
   (
     cd "$proj_dir"
+    if [[ -f sdkconfig && sdkconfig.defaults -nt sdkconfig ]]; then
+      echo "    sdkconfig.defaults updated -> refreshing sdkconfig..."
+      rm -f sdkconfig
+    fi
     idf.py set-target esp32 >/dev/null 2>&1 || true
     idf.py build
   )
+}
+
+build_crash_test() {
+  local proj_dir="$ROOT_DIR/firmware/test_app"
+  local out_dir="$proj_dir/build_crash_test"
+  local crash_defaults="$out_dir/sdkconfig.crash"
+  echo "==> Building deliberately-crashing test_app (for live A/B auto-rollback demo)..."
+  mkdir -p "$out_dir"
+  printf 'CONFIG_TEST_APP_SIMULATE_CRASH=y\n' > "$crash_defaults"
+  rm -f "$out_dir/sdkconfig"
+  (
+    cd "$proj_dir"
+    idf.py -B "$out_dir" \
+      -D SDKCONFIG="$out_dir/sdkconfig" \
+      -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;$crash_defaults" \
+      build
+  )
+  echo "    Output: $out_dir/esp32_test_app.bin"
 }
 
 install_bootloader() {
@@ -50,24 +72,28 @@ install_bootloader() {
   fi
 
   local blank_otadata="$bl_build/otadata_factory.bin"
-  python3 -c "open('$blank_otadata', 'wb').write(b'\xff' * 0x2000)"
+  local blank_meta="$bl_build/boot_meta_blank.bin"
+  python3 -c "open('$blank_otadata', 'wb').write(b'\xff' * 0x2000); open('$blank_meta', 'wb').write(b'\xff' * 0x1000)"
 
-  echo "==> One-time USB-UART install of Native ESP-IDF v4 bootloader on $port (no JTAG)..."
-  echo "    0x001000 -> ESP-IDF stage-2 bootstrap  (bootloader/bootloader.bin)"
-  echo "    0x008000 -> Custom partition table     (partition_table/partition-table.bin)"
+  echo "==> One-time USB-UART install of Native ESP-IDF v4.1 A/B bootloader on $port (no JTAG)..."
+  echo "    0x001000 -> ESP-IDF stage-2 bootstrap  (bootloader/bootloader.bin, rollback enabled)"
+  echo "    0x008000 -> Custom A/B partition table (app_0 @ 0x70000, app_1 @ 0x220000)"
   echo "    0x00E000 -> Blank otadata (0xFF)       (selects uart_boot @ 0x10000)"
-  echo "    0x010000 -> Custom UART bootloader     (esp32_uart_bootloader.bin)"
+  echo "    0x010000 -> Custom UART A/B bootloader (esp32_uart_bootloader.bin)"
+  echo "    0x3D0000 -> Blank boot_meta (0xFF)     (resets A/B slot metadata)"
 
   python3 -m esptool --chip esp32 --port "$port" --baud 460800 \
     --before default-reset --after hard-reset write-flash -z \
-    0x1000  "$bl_build/bootloader/bootloader.bin" \
-    0x8000  "$bl_build/partition_table/partition-table.bin" \
-    0xE000  "$blank_otadata" \
-    0x10000 "$bl_build/esp32_uart_bootloader.bin"
+    0x1000   "$bl_build/bootloader/bootloader.bin" \
+    0x8000   "$bl_build/partition_table/partition-table.bin" \
+    0xE000   "$blank_otadata" \
+    0x10000  "$bl_build/esp32_uart_bootloader.bin" \
+    0x3D0000 "$blank_meta"
 
-  echo "==> Native ESP-IDF UART Bootloader installed! Flash applications over UART with:"
-  echo "    python3 tools/uart_flasher.py --port $port --firmware firmware/test_app/build/esp32_test_app.bin --version test-app-idf --monitor 6"
-  echo "    python3 tools/uart_flasher.py --port $port --firmware build/esp32_secure_mqtt_led.bin --version mqtt-v4-idf --monitor 10"
+  echo "==> Native ESP-IDF v4.1 A/B UART Bootloader installed! Flash applications over UART with:"
+  echo "    python3 tools/uart_flasher.py --port $port --firmware build/esp32_secure_mqtt_led.bin --version mqtt-v4.1 --monitor 10"
+  echo "    python3 tools/uart_flasher.py --port $port --firmware firmware/test_app/build/esp32_test_app.bin --version test-app-v4.1 --monitor 6"
+  echo "    python3 tools/uart_flasher.py --port $port --rollback --monitor 10"
 }
 
 cmd="${1:-help}"
@@ -81,6 +107,9 @@ case "$cmd" in
   build-test-app)
     build_project "test_app" "$ROOT_DIR/firmware/test_app"
     ;;
+  build-crash-test)
+    build_crash_test
+    ;;
   build-all)
     build_project "uart_bootloader" "$ROOT_DIR/firmware/bootloader"
     build_project "test_app" "$ROOT_DIR/firmware/test_app"
@@ -90,7 +119,7 @@ case "$cmd" in
     install_bootloader "${2:-/dev/ttyUSB0}"
     ;;
   *)
-    echo "Usage: $0 {build-all|build-bootloader|build-app|build-test-app|install-bootloader [PORT]}"
+    echo "Usage: $0 {build-all|build-bootloader|build-app|build-test-app|build-crash-test|install-bootloader [PORT]}"
     exit 1
     ;;
 esac

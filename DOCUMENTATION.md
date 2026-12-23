@@ -1,153 +1,118 @@
-# ESP32 MQTT LED Control — Version 4 (`v4` — Minimal UART Bootloader & mTLS) Documentation
+# ESP32 MQTT LED Control — Version 4.1 (`v4.1` — A/B Round-Robin UART Bootloader & mTLS, Native ESP-IDF) Documentation
 
 ## 1. Overview
 
-**Version 4 (`v4`)** adds a **minimal custom UART packet-based bootloader**, **strictly separated bootloader and application flash regions**, a **Python host firmware flasher**, and **multi-layer cryptographic application validation** on top of `v3`'s Mutual TLS (mTLS) LED controller:
+**Version 4.1 (`v4.1` on the `esp-idf` branch)** upgrades the native ESP-IDF `v6.1.1` firmware architecture with **two symmetric application partitions (`app_0` and `app_1`)** in a **RAID-1 / backup-style round-robin** configuration, **probation self-test confirmation**, **automatic crash rollback**, and **instant manual rollback**:
 
-1. **Minimal Custom UART Bootloader (`bootloader/bootloader.ino`):** Self-contained, zero-Wi-Fi/zero-TLS bootloader (~273 KB) installed once via USB-UART (no JTAG) into the dedicated `uart_boot` (`factory @ 0x10000`) partition.
-2. **Separate Bootloader, Application & Metadata Memory Regions (`partitions.csv`):** Isolates `nvs` (`0x9000`, 20 KB), `otadata` (`0xE000`, 8 KB), `uart_boot` (`0x10000`, 512 KB), `app` (`0x90000`, 2048 KB), and `boot_meta` (`0x290000`, 64 KB). Interrupted or corrupted flashes can never overwrite the bootloader or wipe encrypted NVS credentials.
-3. **Packet-Based UART Transfer (`bootloader/protocol.h` + `tools/uart_flasher.py`):** Transfers compiled `.bin` firmwares from Python over `115200` baud UART in CRC-32-protected framed packets (`≤1024 B` payload) with stop-and-wait ARQ retries (`ACK`/`NAK`), idempotent duplicate packet handling, and lazy sector erase (`OTA_WITH_SEQUENTIAL_WRITES`).
-4. **Validation Before Execution:** Before switching `otadata` and rebooting into `app @ 0x90000`, the bootloader verifies exact byte length, ESP32 image integrity (`esp_ota_end`), **full flash read-back IEEE CRC-32 and SHA-256**, and writes a CRC-32-protected `BootMetadata` record to `boot_meta`.
-5. **JTAG-Free Re-Entry & Full `v3` Capabilities Preserved:** Running applications (`MQTT/MQTT.ino` and `test_app/test_app.ino`) accept `BOOTLOAD` / `UPDATE` over UART (or holding `GPIO 0` for 2 s) to return to `uart_boot` seamlessly, while retaining all `v3` mTLS, per-CN ACL, encrypted NVS, 3-pin GPIO integrity, and `PRODUCTION_MODE` features.
+1. **Minimal Custom A/B UART Bootloader (`firmware/bootloader/main/bootloader_main.c`):** Self-contained, zero-Wi-Fi/zero-TLS bootloader (`~186 KB`, `v4.1-ab-1.0`) installed once via USB-UART (no JTAG) into `uart_boot` (`factory @ 0x010000`, `384 KB`).
+2. **Dual-Slot A/B Round-Robin Partition Table (`partitions.csv`):** Isolates `nvs` (`0x009000`, `20 KB`), `otadata` (`0x00E000`, `8 KB`), `uart_boot` (`0x010000`, `384 KB`), **`app_0` (`ota_0 @ 0x070000`, `1728 KB`)**, **`app_1` (`ota_1 @ 0x220000`, `1728 KB`)**, and `boot_meta` (`0x3D0000`, `64 KB`). Every firmware update writes exclusively to the **inactive** slot (`last_good_slot ^ 1`), leaving the confirmed working firmware untouched as a hot backup.
+3. **Packet-Based UART Protocol v2 (`components/boot_protocol/` + `tools/uart_flasher.py`):** Transfers compiled `.bin` firmwares over `115200` baud UART in CRC-32-protected framed packets (`≤1024 B` payload) with stop-and-wait ARQ retries (`ACK`/`NAK`), idempotent duplicate packet handling, lazy sector erase (`OTA_WITH_SEQUENTIAL_WRITES`), dual-slot inspection (`CMD_GET_INFO`), and host-triggered rollback (`CMD_ROLLBACK = 0x08`).
+4. **6-Layer Validation + Probation & Automatic Crash Rollback:** On `CMD_END`, the bootloader verifies exact byte length, ESP32 image integrity (`esp_ota_end`), **full flash read-back IEEE CRC-32 and TF-PSA-Crypto SHA-256**, persists CRC-32-protected `boot_ab_metadata_t` in `boot_meta`, and sets `otadata` to the new slot in `ESP_OTA_IMG_NEW` → `ESP_OTA_IMG_PENDING_VERIFY` state (`CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y`). Newly booted apps must pass their self-test and call `boot_meta_confirm_running_app()` (main app: upon `MQTT_EVENT_CONNECTED`; `test_app`: after 2 s alive). If an unconfirmed firmware crashes or resets before confirming, Stage-2 marks it `ESP_OTA_IMG_ABORTED` and returns to `uart_boot`, which invalidates the failed slot, increments `rollback_count`, verifies the backup slot, and boots the backup automatically.
+5. **JTAG-Free Re-Entry, Manual Rollback & Full `v3` Features Preserved:** Running applications (`main/app_main.c`, `main/serial_console.c`, and `firmware/test_app/main/test_app_main.c`) accept `BOOTLOAD` / `UPDATE` (or 2 s `GPIO 0` hold) to enter `uart_boot`, and `ROLLBACK` to switch immediately to the backup A/B slot, while retaining all `v3` mTLS, per-CN ACL, TF-PSA-Crypto AES-128-CTR encrypted NVS, 3-pin GPIO integrity, and Production/Development mode features.
 
 ---
 
-## 1.5 Bootloader Architecture, Memory Map & UART Packet Protocol (`v4`)
+## 1.5 A/B Bootloader Architecture, Memory Map & UART Packet Protocol `v2` (`v4.1`)
 
 ### Flash Partition Layout (`partitions.csv`, 4 MB Flash)
 
 ```text
-0x001000 ┌─────────────────────────────────────────────────────┐
-         │ ESP32 Stage-2 Bootstrap (28 KB)                     │
-0x008000 ├─────────────────────────────────────────────────────┤
-         │ Custom Partition Table (4 KB)                       │
-0x009000 ├─────────────────────────────────────────────────────┤
-         │ nvs (20 KB) — Encrypted Wi-Fi & Broker IP           │
-0x00E000 ├─────────────────────────────────────────────────────┤
-         │ otadata (8 KB) — Active Boot Selector               │
-0x010000 ├─────────────────────────────────────────────────────┤
-         │ uart_boot [factory] (512 KB)                        │
-         │   Minimal Custom UART Bootloader (bootloader.ino)   │
-0x090000 ├─────────────────────────────────────────────────────┤
-         │ app [ota_0] (2048 KB)                               │
-         │   Validated Application (MQTT.ino or test_app.ino)  │
-0x290000 ├─────────────────────────────────────────────────────┤
-         │ boot_meta [data/0x40] (64 KB)                       │
-         │   CRC-32-Protected BootMetadata (size/CRC/SHA-256)  │
-0x2A0000 └─────────────────────────────────────────────────────┘
+0x001000 ┌──────────────────────────────────────────────────────────┐
+         │ ESP-IDF Stage-2 Bootstrap (28 KB, rollback enabled)      │
+0x008000 ├──────────────────────────────────────────────────────────┤
+         │ Custom Partition Table (4 KB)                            │
+0x009000 ├──────────────────────────────────────────────────────────┤
+         │ nvs (20 KB) — Encrypted Wi-Fi & Broker IP (preserved)    │
+0x00E000 ├──────────────────────────────────────────────────────────┤
+         │ otadata (8 KB) — Active Slot & Rollback State Machine    │
+0x010000 ├──────────────────────────────────────────────────────────┤
+         │ uart_boot [factory] (384 KB)                             │
+         │   Native ESP-IDF Minimal A/B UART Bootloader (~186 KB)   │
+0x070000 ├──────────────────────────────────────────────────────────┤
+         │ app_0 [ota_0] (1728 KB)                                  │
+         │   Application Slot A (Active or Untouched Backup)        │
+0x220000 ├──────────────────────────────────────────────────────────┤
+         │ app_1 [ota_1] (1728 KB)                                  │
+         │   Application Slot B (Inactive Target or Backup)         │
+0x3D0000 ├──────────────────────────────────────────────────────────┤
+         │ boot_meta [data/0x40] (64 KB)                            │
+         │   CRC-32-Protected boot_ab_metadata_t (v2 A/B records)   │
+0x3E0000 └──────────────────────────────────────────────────────────┘
 ```
 
-### Binary UART Frame Format (`115200` baud, 8N1)
+### Binary UART Frame Format (`115200` baud, 8N1, Protocol `v2`)
 
 | Field | Offset | Size | Description |
 | :--- | :---: | :---: | :--- |
 | `SYNC0`, `SYNC1` | `0` | `2 B` | Fixed frame preamble `0xAA`, `0x55`. |
-| `TYPE` | `2` | `1 B` | Command or response code (`CMD_PING`..`CMD_GET_INFO`, `RESP_ACK`/`PONG`/`INFO`/`NAK`). |
-| `SEQ` | `3` | `2 B LE` | Packet sequence number (`0..N-1` for `CMD_DATA`; `0xFFFC..0xFFFF` for control commands). |
+| `TYPE` | `2` | `1 B` | Command or response code (`CMD_PING`..`CMD_ROLLBACK`, `RESP_ACK`/`PONG`/`INFO`/`NAK`). |
+| `SEQ` | `3` | `2 B LE` | Packet sequence number (`0..N-1` for `CMD_DATA`; `0xFFFB..0xFFFF` for control commands). |
 | `LEN` | `5` | `2 B LE` | Payload byte length (`0..1024`). |
-| `PAYLOAD` | `7` | `LEN B` | Packed little-endian payload struct or raw firmware chunk. |
+| `PAYLOAD` | `7` | `LEN B` | Packed little-endian payload struct (`boot_pong_payload_t`, `boot_info_payload_t`, etc.) or raw firmware chunk. |
 | `CRC32` | `7 + LEN` | `4 B LE` | Standard IEEE 802.3 CRC-32 (`0xEDB88320`) over `[TYPE | SEQ | LEN | PAYLOAD]`. |
 
-### Transfer & Validation Flow
+### Round-Robin Transfer, Probation & Rollback Flow
 
-1. **Bootloader Entry:** `tools/uart_flasher.py` sends `BOOTLOAD\r\n` (if an app is running, it switches `otadata` back to `factory` and restarts) and polls `CMD_PING` until `RESP_PONG` returns the separate `uart_boot` and `app` memory bounds.
-2. **Session Init (`CMD_BEGIN`):** Host sends `image_size`, `image_crc32`, `image_sha256[32]`, and `fw_version[32]`. Bootloader verifies size fits `app`, erases `boot_meta` (preventing partial-image boots on power loss), and opens `esp_ota_begin(app, OTA_WITH_SEQUENTIAL_WRITES)`.
+1. **Bootloader Entry:** `tools/uart_flasher.py` sends `BOOTLOAD\r\n` (if an app is running, it switches `otadata` back to `factory` and restarts) and polls `CMD_PING` until `RESP_PONG` returns both slot regions (`app_0`, `app_1`), `active_slot`, `last_good_slot`, `target_slot` (`last_good_slot ^ 1`), and `rollback_count`.
+2. **Session Init (`CMD_BEGIN`):** Host sends `image_size`, `image_crc32`, `image_sha256[32]`, and `fw_version[32]`. Bootloader selects the **inactive** `target_slot`, invalidates *only* that target slot in `boot_meta` (keeping the backup slot 100% untouched), and opens `esp_ota_begin(s_slot_parts[target_slot], OTA_WITH_SEQUENTIAL_WRITES)`.
 3. **Packet Stream (`CMD_DATA`):** Host sends sequential `1024`-byte chunks; bootloader checks frame CRC-32 and `SEQ`, writes to flash via `esp_ota_write`, and replies `RESP_ACK` (or `RESP_NAK` on CRC error, triggering automatic host retry; duplicate retries are handled idempotently).
-4. **Validation (`CMD_END`):** Bootloader verifies exact byte count, runs `esp_ota_end()` (ESP32 image header/segment/checksum validation), reads back every written byte from `app` flash to recompute IEEE CRC-32 + mbedTLS SHA-256, writes `BootMetadata` to `boot_meta`, and sets active boot partition to `app` (`esp_ota_set_boot_partition`).
-5. **Execution (`CMD_BOOT`):** Host sends `CMD_BOOT`; bootloader acknowledges, flushes UART, and invokes `esp_restart()`, executing the validated application from `0x090000`.
+4. **6-Layer Validation (`CMD_END`):** Bootloader verifies exact byte count, runs `esp_ota_end()`, reads back every written byte from `target_slot` to recompute IEEE CRC-32 + TF-PSA-Crypto SHA-256, writes `boot_ab_metadata_t` with `slots[target_slot].valid = 1`, `confirmed = 0`, `pending_slot = target_slot`, and selects `target_slot` in `otadata` (`ESP_OTA_IMG_NEW`).
+5. **Probation Execution (`CMD_BOOT`):** Host sends `CMD_BOOT`; bootloader acknowledges and calls `esp_restart()`. Stage-2 transitions `target_slot` to `ESP_OTA_IMG_PENDING_VERIFY` and executes it.
+6. **Self-Test Confirmation or Automatic Crash Rollback:**
+   - **Healthy App:** Main app confirms on `MQTT_EVENT_CONNECTED` (and `test_app` after 2 s alive) via `boot_meta_confirm_running_app()`, calling `esp_ota_mark_app_valid_cancel_rollback()` and promoting `last_good_slot = running_slot` with `confirmed = 1` and `pending_slot = BOOT_SLOT_NONE`.
+   - **Crashing / Faulty App:** If the unconfirmed app calls `abort()`, panics, or resets before confirming, Stage-2 marks `target_slot` as `ESP_OTA_IMG_ABORTED` and falls back to `uart_boot`. On startup, `uart_boot` detects `pending_slot` is aborted, marks it invalid, increments `rollback_count`, verifies `last_good_slot` from flash, and immediately boots the untouched backup slot.
+7. **Manual Rollback (`CMD_ROLLBACK` / Serial `ROLLBACK`):** Either `python3 tools/uart_flasher.py --port /dev/ttyUSB0 --rollback` (via `uart_boot`, which performs full flash read-back verification of the backup slot first) or sending `ROLLBACK` on the running app's UART console switches `otadata` and `boot_meta` to the other valid A/B slot and reboots. Previously confirmed backup slots cancel Stage-2's probation timer immediately on startup so offline rollbacks never trigger false rollbacks.
 
-### Why Separate `uart_boot` and `app` Regions Matter
+### Fault Tolerance Comparison (`v4` Single-Slot vs. `v4.1` Dual-Slot A/B)
 
-| Scenario | Single-App Layout (`v1`–`v3`) | Separate `v4` Flash Regions |
+| Scenario | Single-App Layout (`v4`) | Dual-Slot A/B Round-Robin (`v4.1`) |
 | :--- | :--- | :--- |
-| **USB disconnected mid-flash** | Board left partially flashed until re-flashed via `esptool`/JTAG | Only `app` (`0x090000`) is modified; `uart_boot` (`0x010000`) remains intact and refuses to boot a partial image |
-| **Corrupted `.bin` transmitted** | Can boot invalid bytes and crash-loop | `CMD_END` rejects bad magic/CRC-32/SHA-256 and leaves `otadata` pointing to `uart_boot` |
-| **Firmware updates** | Full-chip erase risks wiping settings | `nvs` (`0x009000`) is untouched — encrypted Wi-Fi & broker credentials survive every update |
-| **Switching applications (`test_app` ↔ `MQTT`)** | Requires Arduino IDE / `esptool` each time | One Python UART command (`115200` baud) — **no JTAG required** |
+| **USB disconnected / power lost mid-flash** | Active app erased; board stays in `uart_boot` until re-flashed | Only the **inactive** slot is touched; `uart_boot` automatically boots the untouched confirmed backup slot after 5 s |
+| **Corrupted `.bin` transmitted** | Rejected on `CMD_END`; previous app already overwritten | Rejected on `CMD_END`; confirmed backup slot remains intact and bootable |
+| **Valid `.bin` that crashes or hangs after boot** | Crash-loops until manual intervention | Stage-2 marks slot `ABORTED` → `uart_boot` automatically rolls back to the verified backup slot and increments `rollback_count` |
+| **Bad release discovered after deployment** | Must re-flash previous `.bin` over UART | Instant 1-second rollback via `--rollback` or UART `ROLLBACK` |
+| **NVS Wi-Fi & broker credentials** | Preserved across updates | Preserved across all A/B updates and rollbacks |
 
-### Boot Sequence Flowchart (Power-On to Running Code)
-
-```mermaid
-flowchart TD
-    PWR(["Power On / Reset"]) --> ROM["1. Silicon ROM Bootloader\n(Hardwired inside ESP32 chip)\nLoads 0x001000 from Flash"]
-    ROM --> STG2["2. ESP32 Stage-2 Bootstrap (0x001000)\nReads Partition Table (0x008000)\nand otadata (0x00E000)"]
-    STG2 --> CHK_OTA{"What does otadata\npoint to?"}
-
-    CHK_OTA -- "Points to app (ota_0)" --> RUN_APP["Maps 0x090000 via MMU\nExecutes Application\n(MQTT.ino or test_app.ino)"]
-    CHK_OTA -- "Blank (0xFF) / factory" --> RUN_BL["Maps 0x010000 via MMU\nExecutes uart_boot\n(bootloader/bootloader.ino)"]
-
-    RUN_BL --> VAL_START["Reads boot_meta (0x290000)\nRe-verifies app flash:\nMagic 0xE9 + CRC-32 + SHA-256"]
-    VAL_START --> CHK_BTN{"GPIO 0 held LOW\nOR app invalid?"}
-
-    CHK_BTN -- "YES" --> STAY["Stay in UART Update Mode\nindefinitely (LED blinks 500 ms)\nWait for Python CMD_PING"]
-    CHK_BTN -- "NO (Valid app exists)" --> WAIT5["5-second Auto-Boot Window\n(LED blinks fast 150 ms)\nListen for CMD_PING or GPIO 0"]
-
-    WAIT5 --> PING_IN{"Did Python send\nCMD_PING in 5s?"}
-    PING_IN -- "YES" --> STAY
-    PING_IN -- "NO (5s expired)" --> SET_APP["Set otadata -> app (0x090000)\ncall esp_restart()"]
-    SET_APP --> PWR
-
-    RUN_APP --> TRIGGER{"User/Python sends BOOTLOAD\nOR holds GPIO 0 for 2s?"}
-    TRIGGER -- "YES" --> SET_FAC["Set otadata -> factory (0xFF)\ncall esp_restart()"]
-    SET_FAC --> PWR
-    TRIGGER -- "NO" --> LOOP["Normal Application Operation\n(Wi-Fi + mTLS + LED + GPIO Probe)"]
-```
-
-> **Note on partition switching:** On ESP32, flash code executes through the hardware MMU cache configured by Stage-2 at boot. Switching between `uart_boot` (`0x010000`) and `app` (`0x090000`) therefore updates `otadata` (`0x00E000`) via `esp_ota_set_boot_partition()` and calls `esp_restart()`.
-> - **App → Bootloader:** `esp_ota_set_boot_partition(factory)` erases `otadata` back to `0xFF`.
-> - **Bootloader → App:** `esp_ota_set_boot_partition(app)` writes the `ota_0` selection record into `otadata`.
-
-### UART Packet Transfer & Validation Sequence
+### A/B Round-Robin Transfer & Crash-Rollback Sequence
 
 ```mermaid
 sequenceDiagram
     participant PY as Python Flasher (tools/uart_flasher.py)
-    participant APP as Running App (0x090000)
-    participant BL as uart_boot Bootloader (0x010000)
-    participant FLASH as ESP32 Flash (app + boot_meta)
+    participant A0 as Slot app_0 (Confirmed Backup)
+    participant BL as uart_boot (0x010000)
+    participant A1 as Slot app_1 (Inactive Target)
 
-    Note over PY,APP: Step 1: Enter bootloader without JTAG
-    PY->>APP: "BOOTLOAD\r\n" (115200 baud)
-    APP->>FLASH: Erase otadata (0x00E000 -> factory)
-    APP->>BL: esp_restart() -> Boots into uart_boot
+    Note over PY,A0: Step 1: Enter bootloader from confirmed app_0
+    PY->>A0: "BOOTLOAD\r\n" (115200 baud)
+    A0->>BL: Set otadata -> factory, esp_restart()
 
-    Note over PY,BL: Step 2: Handshake & query memory regions
+    Note over PY,BL: Step 2: Handshake & round-robin target selection
     PY->>BL: CMD_PING (seq=0)
-    BL-->>PY: RESP_PONG (v4-boot-1.0, boot=0x10000/512KB, app=0x90000/2048KB)
+    BL-->>PY: RESP_PONG (v4.1-ab-1.0, active=app_0, last_good=app_0, target=app_1)
 
-    Note over PY,FLASH: Step 3: Start session & invalidate old metadata
+    Note over PY,A1: Step 3: Flash ONLY inactive slot app_1 (app_0 untouched!)
     PY->>BL: CMD_BEGIN (size, CRC32, SHA-256, version)
-    BL->>FLASH: Erase boot_meta (0x290000) first (crash-safe)
-    BL->>FLASH: esp_ota_begin(app, OTA_WITH_SEQUENTIAL_WRITES)
+    BL->>A1: Invalidate app_1 metadata only + esp_ota_begin(app_1)
     BL-->>PY: RESP_ACK (seq=0xFFFE)
+    PY->>BL: CMD_DATA (seq=0..N-1, 1024 B chunks, CRC32 ARQ)
+    BL->>A1: esp_ota_write(1024 B)
+    BL-->>PY: RESP_ACK / RESP_NAK (retry on CRC error)
 
-    Note over PY,FLASH: Step 4: Stream 1024-byte packets (Stop-and-Wait ARQ)
-    PY->>BL: CMD_DATA (seq=0, bytes 0..1023, CRC32)
-    BL->>FLASH: esp_ota_write(1024 bytes)
-    BL-->>PY: RESP_ACK (seq=0)
-
-    rect rgb(80, 30, 30)
-        Note over PY,BL: Automatic recovery on corrupted packet
-        PY->>BL: CMD_DATA (seq=5, corrupted CRC32)
-        BL-->>PY: RESP_NAK (seq=5, ERR_BAD_CRC)
-        PY->>BL: CMD_DATA (seq=5, retransmitted clean)
-        BL->>FLASH: esp_ota_write(1024 bytes)
-        BL-->>PY: RESP_ACK (seq=5)
-    end
-
-    Note over PY,FLASH: Step 5: 6-Layer Validation before updating otadata
+    Note over PY,A1: Step 4: 6-Layer Validation & Probation Boot
     PY->>BL: CMD_END (seq=0xFFFF)
-    BL->>FLASH: 1. Check exact byte count == image_size
-    BL->>FLASH: 2. esp_ota_end() -> verify ESP32 image magic 0xE9 & segments
-    BL->>FLASH: 3 & 4. Read back flash -> recompute CRC32 & SHA-256
-    BL->>FLASH: 5. Write CRC32-protected BootMetadata to boot_meta (0x290000)
-    BL->>FLASH: 6. Set otadata -> app (0x090000)
-    BL-->>PY: RESP_ACK (VerifyResult: ALL 6 FLAGS PASSED)
-
-    Note over PY,APP: Step 6: Execute validated application
+    BL->>A1: Size + esp_ota_end + Read-back CRC32 & SHA-256 + boot_meta (pending=app_1)
+    BL-->>PY: RESP_ACK (VerifyResult: target=app_1, backup=app_0)
     PY->>BL: CMD_BOOT (seq=0xFFFD)
-    BL-->>PY: RESP_ACK (seq=0xFFFD)
-    BL->>APP: esp_restart() -> Boots validated app @ 0x090000
+    BL->>A1: Reboot into app_1 (ESP_OTA_IMG_PENDING_VERIFY)
+
+    alt Healthy Firmware
+        A1->>A1: Passes self-test (MQTT connected / 2s test_app)
+        A1->>A1: boot_meta_confirm_running_app() -> VALID, last_good=app_1
+    else Faulty / Crashing Firmware (e.g. build_crash_test)
+        A1--xBL: abort() / panic before confirming -> Stage-2 marks app_1 ABORTED
+        BL->>A0: Detects aborted pending_slot -> invalidates app_1, rollbacks++, verifies app_0
+        BL->>A0: Automatically boots untouched backup app_0 -> Online!
+    end
 ```
 
 ---
@@ -164,11 +129,11 @@ flowchart TD
 
     Router["Wi-Fi Router (Local LAN)"]
 
-    subgraph ESP32["ESP32 DevKit (mTLS Client + Integrity Monitor)"]
-        NVS["Hardened Encrypted NVS\nWi-Fi + Broker IP (AES-128-CTR)\n(nvs_creds.h)"]
-        TLS["WiFiClientSecure + PubSubClient\n512B Buffer | 15s Timeouts\nCA_CERT + CLIENT_CERT + CLIENT_KEY\n(CN=esp32-led-subscriber)"]
-        Mode["Build Mode Gate\nPRODUCTION_MODE (1=Prod / 0=Dev)"]
-        Probe["4-Step GPIO Integrity Engine\nBoot + Periodic 5s millis()\n3-Count Debounce"]
+    subgraph ESP32["ESP32 DevKit (Native ESP-IDF mTLS Client + Integrity Monitor)"]
+        NVS["Hardened Encrypted NVS\nWi-Fi + Broker IP (PSA AES-128-CTR)\n(main/nvs_creds.c)"]
+        TLS["esp_mqtt_client + esp-tls (mbedTLS)\n1024 B Buffer | 15s Timeout\nca_cert.pem + client_cert.pem + client_key.pem\n(CN=esp32-led-subscriber)"]
+        Mode["Menuconfig Mode Gate\nCONFIG_APP_PRODUCTION_MODE (y=Prod / n=Dev)"]
+        Probe["4-Step GPIO Integrity Engine\nBoot + Periodic 5s esp_timer\n3-Count Debounce"]
         Pins["GPIO 2 (LED Drive)\nGPIO 18 (Open-Drain VGND)\nGPIO 35 (ADC1_CH7 Sense)"]
         NVS --> TLS
         TLS --> Probe
@@ -188,38 +153,43 @@ flowchart TD
 
 ---
 
-## 3. Directory & File Structure
+## 3. Directory & File Structure (`esp-idf` Branch — `v4.1`)
 
 ```text
 .
-├── partitions.csv              # Custom 4 MB partition table (uart_boot @ 0x10000, app @ 0x90000, boot_meta @ 0x290000)
-├── bootloader/
-│   ├── bootloader.ino          # Minimal custom UART packet bootloader (factory partition)
-│   ├── protocol.h              # Binary packet protocol, IEEE CRC-32 & BootMetadata struct
-│   └── partitions.csv          # Synced partition table for Arduino builds
-├── MQTT/
-│   ├── MQTT.ino                # ESP32 mTLS subscriber, LED controller, GPIO monitor, Prod/Dev modes & BOOTLOAD entry
-│   ├── nvs_creds.h             # Hardened AES-128-CTR encrypted NVS manager (Wi-Fi + Broker IP + ASCII check)
-│   ├── ca_cert.h               # Root CA certificate header (auto-generated by generate_certs.sh)
-│   ├── client_cert.h.example   # Safe template for gitignored MQTT/client_cert.h (CLIENT_CERT + CLIENT_KEY)
-│   ├── diagram.json            # Wokwi breadboard circuit definition for the 3-pin sensing hardware
-│   └── partitions.csv          # Synced partition table for Arduino builds
-├── test_app/
-│   ├── test_app.ino            # Lightweight sample application for testing UART flashing & app switching
-│   └── partitions.csv          # Synced partition table for Arduino builds
+├── CMakeLists.txt                   # Root ESP-IDF project (Main mTLS MQTT LED App)
+├── sdkconfig.defaults               # 4 MB flash, custom partitions.csv, rollback enabled, mTLS defaults
+├── partitions.csv                   # Custom 4 MB A/B partition table (uart_boot @ 0x10000, app_0 @ 0x70000, app_1 @ 0x220000, boot_meta @ 0x3D0000)
+├── esp-idf.code-workspace           # Multi-root Antigravity IDE workspace (Main App, Bootloader, Test App)
+├── components/
+│   └── boot_protocol/               # Shared ESP-IDF component (boot_protocol.h v2, boot_meta.h / boot_meta.c)
+├── main/
+│   ├── CMakeLists.txt               # Embeds mTLS PEM certs via EMBED_TXTFILES
+│   ├── idf_component.yml            # Managed dependency: espressif/mqtt
+│   ├── Kconfig.projbuild            # Menuconfig GUI options (Prod/Dev mode, MQTT, GPIO, thresholds)
+│   ├── app_main.c                   # Wi-Fi, NTP, mTLS MQTT client, A/B self-confirmation & main loop
+│   ├── nvs_creds.c / .h             # TF-PSA-Crypto AES-128-CTR encrypted NVS (eFuse MAC key)
+│   ├── gpio_integrity.c / .h        # ADC1 oneshot + line-fitting calibration + 4-step fault probe
+│   ├── serial_console.c / .h        # Non-blocking UART0 console (START/RESTART/RESET/BOOTLOAD/ROLLBACK)
+│   └── certs/                       # Tracked ca_cert.pem + gitignored client_cert.pem / client_key.pem
+├── firmware/
+│   ├── bootloader/                  # Native ESP-IDF v4.1 A/B UART bootloader (factory @ 0x010000)
+│   └── test_app/                    # Native ESP-IDF sample test app (+ CONFIG_TEST_APP_SIMULATE_CRASH)
 ├── tools/
-│   ├── uart_flasher.py         # Python packet-based UART firmware flasher & verifier
-│   ├── build_and_install.sh    # Build helper & one-time USB-UART bootloader installer
-│   └── requirements.txt        # Python dependency (pyserial)
+│   ├── uart_flasher.py              # Python v2 A/B UART firmware flasher, slot inspector & rollback CLI
+│   ├── idf_build_and_install.sh     # Builds all targets (+ build-crash-test) & one-time bootloader installer
+│   └── requirements.txt             # Python dependency (pyserial)
+├── hardware/
+│   └── diagram.json                 # Wokwi breadboard circuit definition for the 3-pin sensing hardware
 ├── mosquitto/
-│   ├── mosquitto.conf          # Mosquitto mTLS 1.2+, CN identity & ACL broker config
-│   ├── aclfile                 # Per-certificate-CN least-privilege topic ACLs
-│   ├── generate_certs.sh       # OpenSSL 4-cert mTLS PKI & header generator
-│   ├── start_broker.sh         # Starts Mosquitto from mosquitto/ directory
-│   └── certs/                  # Generated ca.crt + gitignored keys & leaf certs (server, esp32, mqttx)
-├── wowki_diagram.png           # Wokwi breadboard circuit diagram
-├── README.md                   # Setup, UART bootloader workflow, wiring & verification guide
-└── DOCUMENTATION.md            # This comprehensive technical documentation
+│   ├── mosquitto.conf               # Mosquitto mTLS 1.2+, CN identity & ACL broker config
+│   ├── aclfile                      # Per-certificate-CN least-privilege topic ACLs
+│   ├── generate_certs.sh            # OpenSSL 4-cert mTLS PKI & PEM exporter (main/certs/)
+│   ├── start_broker.sh              # Starts Mosquitto from mosquitto/ directory
+│   └── certs/                       # Generated ca.crt + gitignored keys & leaf certs (server, esp32, mqttx)
+├── wowki_diagram.png                # Wokwi breadboard circuit diagram
+├── README.md                        # Setup, A/B UART bootloader workflow, wiring & verification guide
+└── DOCUMENTATION.md                 # This comprehensive technical documentation
 ```
 
 ---
@@ -228,9 +198,9 @@ flowchart TD
 
 | Certificate / File | Subject `CN` | Key Usage / EKU | Role | Tracked in Git? |
 | :--- | :--- | :--- | :--- | :---: |
-| `mosquitto/certs/ca.crt` | `ESP32-LED-MQTT-CA` | `CA:TRUE`, `keyCertSign`, `cRLSign` | Root CA pinned on ESP32, Mosquitto, and MQTTX | Yes *(public cert)* |
+| `mosquitto/certs/ca.crt` & `main/certs/ca_cert.pem` | `ESP32-LED-MQTT-CA` | `CA:TRUE`, `keyCertSign`, `cRLSign` | Root CA pinned on ESP32, Mosquitto, and MQTTX | Yes *(public cert)* |
 | `mosquitto/certs/server.crt` + `server.key` | `<BROKER_LAN_IP>` | `CA:FALSE`, `serverAuth`, SAN (`<IP>`, `127.0.0.1`, `localhost`) | Authenticates Mosquitto to clients | **No** *(gitignored)* |
-| `mosquitto/certs/esp32.crt` + `esp32.key` | `esp32-led-subscriber` | `CA:FALSE`, `clientAuth` | Authenticates ESP32 to Mosquitto (exported to `MQTT/client_cert.h`) | **No** *(gitignored)* |
+| `mosquitto/certs/esp32.crt` + `esp32.key` | `esp32-led-subscriber` | `CA:FALSE`, `clientAuth` | Authenticates ESP32 to Mosquitto (exported to `main/certs/client_cert.pem` & `client_key.pem`) | **No** *(gitignored)* |
 | `mosquitto/certs/mqttx.crt` + `mqttx.key` | `mqttx-controller` | `CA:FALSE`, `clientAuth` | Authenticates MQTTX / CLI operator to Mosquitto | **No** *(gitignored)* |
 
 **Topic ACL Matrix (`mosquitto/aclfile`):**
@@ -238,14 +208,14 @@ flowchart TD
 - `user mqttx-controller`: `topic write led/control`, `topic read led/status`, `topic read led/integrity`
 - Uncertified clients are dropped at the TLS handshake (`peer did not return a certificate`); certified clients with unlisted CNs receive zero topic permissions.
 
-### Encrypted NVS Credential Flow (`nvs_creds.h`)
+### Encrypted NVS Credential Flow (`main/nvs_creds.c`)
 
 ```mermaid
 flowchart LR
     USER["3 Serial Monitor Prompts\n[1/3] WiFi SSID\n[2/3] WiFi Password\n[3/3] Mosquitto Broker IP"]
     MAC["ESP32 Hardware eFuse MAC\n(Unique 64-bit chip ID)\nXORed with salt"]
     TRNG["ESP32 Hardware TRNG\nesp_random()\nFresh 16-byte random IV"]
-    AES["mbedTLS AES-128-CTR\nEncrypts each field"]
+    AES["TF-PSA-Crypto AES-128-CTR\nEncrypts each field"]
     NVS["nvs Flash Partition (0x009000)\nStores [16B IV | Ciphertext]\nunder namespace 'creds'"]
 
     USER --> AES
@@ -258,7 +228,7 @@ flowchart LR
 
 ```mermaid
 sequenceDiagram
-    participant ESP as ESP32 (MQTT.ino)
+    participant ESP as ESP32 (main/app_main.c)
     participant MOS as Mosquitto Broker (:8883)
     participant MX as MQTTX / CLI Controller
 
@@ -266,11 +236,12 @@ sequenceDiagram
 
     ESP->>MOS: TCP connect to <BROKER_LAN_IP>:8883
     MOS-->>ESP: Sends server.crt (signed by Root CA)
-    Note over ESP: Verifies server.crt against pinned CA_CERT (ca_cert.h)
-    ESP->>MOS: Sends CLIENT_CERT (esp32.crt) + proves CLIENT_KEY
+    Note over ESP: Verifies server.crt against embedded ca_cert.pem
+    ESP->>MOS: Sends client_cert.pem (esp32.crt) + proves client_key.pem
     Note over MOS: require_certificate true:<br/>Verifies esp32.crt against ca.crt<br/>use_identity_as_username true:<br/>Identity = "esp32-led-subscriber"
 
     Note over ESP,MOS: Encrypted mTLS 1.2+ session established (passwordless)
+    Note over ESP: MQTT_EVENT_CONNECTED -> boot_meta_confirm_running_app()<br/>Marks running A/B slot VALID & confirmed!
 
     ESP->>MOS: SUBSCRIBE led/control
     Note over MOS: aclfile: esp32-led-subscriber read led/control (ALLOWED)
@@ -313,23 +284,23 @@ ESP32                                         External LED Circuit
 - **Isolate `GPIO 18` from Physical `GND`:** `GPIO 18` acts as a switchable low-side sink (`OUTPUT_OPEN_DRAIN`). Connecting it directly to physical `GND` disables the `onFloat` test and triggers `HW_VGND_STUCK_LOW`. *(Note: In `suggested_circuit.png`, the horizontal wire from `GPIO 18` crosses over the `R3` symbol without a junction dot—do **not** tie them together on a breadboard.)*
 - **Place `R3 (10 kΩ)` on the ESP32 Side of the Sensing Jumper:** Tying `R3` directly between `GPIO 35` and physical `GND` ensures that if the jumper wire from `Node S` to `GPIO 35` is unplugged, `GPIO 35` is pulled cleanly to `0 V` rather than floating.
 - **Use `ADC1` (`GPIO 35`), Never `ADC2`:** On ESP32, `ADC2` shares hardware with the Wi-Fi radio and cannot be read reliably while Wi-Fi is active. `GPIO 35` is on `ADC1_CH7` (input-only).
-- **Avoid `pinMode(SENSE_PIN, INPUT)`:** In ESP32 Arduino Core 3.x, calling `pinMode()` on an ADC pin can conflict with the peripheral manager (`periman`). The sketch configures `analogReadResolution(12)`, `analogSetAttenuation(ADC_11db)`, and primes the channel directly with `(void)analogReadMilliVolts(SENSE_PIN)`.
+- **Native ESP-IDF ADC1 Oneshot + Calibration:** [`main/gpio_integrity.c`](main/gpio_integrity.c) configures `ADC_UNIT_1` / `ADC_CHANNEL_7` with `ADC_BITWIDTH_12` and `ADC_ATTEN_DB_12` plus `adc_cali_create_scheme_line_fitting()` for calibrated millivolt readings.
 
 ### 4.3 Component & Electrical Budget (Standard Red LED, 3.3 V Logic)
 
 | Component / Pin | Value / Configuration | Role & Electrical Behavior |
 | :--- | :--- | :--- |
-| **`GPIO 2` (`LED_PIN`)** | `OUTPUT` | Active-`HIGH` drive (`3.3 V` ON, `0 V` OFF). |
-| **`GPIO 18` (`VGND_PIN`)** | `OUTPUT_OPEN_DRAIN` | `LOW` = sinks current through `R2`; `HIGH` = Hi-Z (releases `R2`). |
-| **`GPIO 35` (`SENSE_PIN`)** | `ADC1_CH7`, 12-bit, `ADC_11db` | Reads calibrated millivolts at `Node S` via `analogReadMilliVolts()`. |
-| **`R1` (`R1_OHMS`)** | `330 Ω` | High-side current-limiting resistor (`GPIO 2` → LED anode). |
-| **`R2` (`R2_OHMS`)** | `220 Ω` | Low-side current-sense resistor (`Node S` → `GPIO 18`). Gives `I_LED ≈ V_onSink / R2`. |
-| **`R3` (`R3_OHMS`)** | `10 kΩ` | External pull-down resistor (`GPIO 35` → physical `GND`). |
+| **`GPIO 2` (`CONFIG_APP_LED_GPIO`)** | `GPIO_MODE_OUTPUT` | Active-`HIGH` drive (`3.3 V` ON, `0 V` OFF). |
+| **`GPIO 18` (`CONFIG_APP_VGND_GPIO`)** | `GPIO_MODE_OUTPUT_OD` | `LOW` = sinks current through `R2`; `HIGH` = Hi-Z (releases `R2`). |
+| **`GPIO 35` (`CONFIG_APP_SENSE_GPIO`)** | `ADC1_CH7`, 12-bit, `ADC_ATTEN_DB_12` | Reads calibrated millivolts at `Node S` via `adc_oneshot_read()` + `adc_cali_raw_to_voltage()`. |
+| **`R1`** | `330 Ω` | High-side current-limiting resistor (`GPIO 2` → LED anode). |
+| **`R2`** | `220 Ω` | Low-side current-sense resistor (`Node S` → `GPIO 18`). Gives `I_LED ≈ V_onSink / R2`. |
+| **`R3`** | `10 kΩ` | External pull-down resistor (`GPIO 35` → physical `GND`). |
 | **LED** | Standard Red (`Vf ≈ 1.8–2.1 V`) | Anode to `R1`, cathode to `Node S`. |
 
 **Expected Operating Points:**
 - **Normal LED Current (`onSink`):** `I_LED ≈ (3.3 V - 1.9 V) / (330 Ω + 220 Ω) ≈ 2.5 mA` (safe for ESP32 GPIOs).
-- **Typical `vOnSink`:** `~480–680 mV` (well above ESP32 `ADC1` / `ADC_11db` zero-volt floor of `~142 mV`).
+- **Typical `vOnSink`:** `~480–680 mV` (well above ESP32 `ADC1` / `12 dB` zero-volt floor of `~142 mV`).
 - **Typical `vOnFloat` (`GPIO 18 = Hi-Z`):** `~1450–1750 mV` (current flows through `R3 = 10 kΩ`, `I ≈ 0.16 mA`, raising `Node S` voltage significantly).
 - **Short-Circuit Safety:** Even if the LED is dead-shorted, `I_max = 3.3 V / 550 Ω = 6.0 mA`, protecting both `GPIO 2` and `GPIO 18`.
 
@@ -337,10 +308,10 @@ ESP32                                         External LED Circuit
 
 ## 5. GPIO Hardware Integrity Detection Engine
 
-### 5.1 The 4-Step Non-Invasive Electrical Probe (`measureHardwareState()`)
-At boot (`3` initial checks) and every **`5000 ms`** during `loop()` (non-blocking `millis()`), the ESP32 executes a 4-state measurement sequence:
+### 5.1 The 4-Step Non-Invasive Electrical Probe (`main/gpio_integrity.c`)
+At boot (`3` initial checks) and every **`5000 ms`** during the main loop (`esp_timer_get_time()`), the ESP32 executes a 4-state measurement sequence:
 
-| Step | `GPIO 2` (`LED_PIN`) | `GPIO 18` (`VGND_PIN`) | Variable | What It Tests |
+| Step | `GPIO 2` (`LED`) | `GPIO 18` (`VGND`) | Variable | What It Tests |
 | :--- | :--- | :--- | :--- | :--- |
 | **1** | `LOW` | `LOW` (sink) | `vOffSink` | Verifies `Node S` is near `0 V` when LED is OFF (detects shorts to `3.3 V` or wrong pin mapping). |
 | **2** | `HIGH` | `LOW` (sink) | `vOnSink` | Drives normal LED current through `R1 → LED → R2`; measures `I_LED × R2`. |
@@ -348,25 +319,25 @@ At boot (`3` initial checks) and every **`5000 ms`** during `loop()` (non-blocki
 | **4** | `LOW` | `HIGH` (Hi-Z) | `vOffFloat` | Verifies `R3` pulls `Node S` cleanly back to `0 V` when `GPIO 18` is Hi-Z (detects disconnected `R3` / `GND`). |
 
 **Timing & Flicker Prevention:**
-- Each step waits `ADC_SETTLE_US = 300 µs` (>500× the circuit's `< 0.5 µs` RC settling time), then averages `ADC_SAMPLES = 4` readings spaced `50 µs` apart.
-- Total 4-step probe duration is **`~2.5 ms`** (active ON pulse `~0.5 ms`), immediately followed by `applyLedState()` to restore the user's commanded LED state—making the probe virtually invisible to the human eye.
+- Each step waits `300 µs` (>500× the circuit's `< 0.5 µs` RC settling time), then averages `4` readings spaced `50 µs` apart.
+- Total 4-step probe duration is **`~2.5 ms`** (active ON pulse `~0.5 ms`), immediately restoring the user's commanded LED state—making the probe virtually invisible to the human eye.
 
-### 5.2 Calibration Thresholds (`MQTT/MQTT.ino`)
+### 5.2 Calibration Thresholds (`main/Kconfig.projbuild`)
 
-| Constant | Default Value | Purpose |
+| Kconfig Symbol | Default Value | Purpose |
 | :--- | :--- | :--- |
-| `THRESH_OFF_MAX_MV` | `220 mV` | Maximum allowed voltage when `GPIO 2 = LOW` (clears ESP32 `ADC_11db` `~142 mV` 0 V floor) |
-| `THRESH_SINK_MIN_MV` | `250 mV` | Minimum healthy `vOnSink` |
-| `THRESH_SINK_MAX_MV` | `950 mV` | Maximum healthy `vOnSink` |
-| `THRESH_FLOAT_MIN_MV` | `1000 mV` | Minimum healthy `vOnFloat` |
-| `THRESH_DELTA_MIN_MV` | `250 mV` | Minimum voltage rise (`vOnFloat - vOnSink`) when `GPIO 18` releases |
-| `THRESH_SHORT_FLOAT_MV` | `2500 mV` | `vOnFloat` above this indicates missing LED forward drop (suspected short) |
+| `CONFIG_APP_THRESH_OFF_MAX_MV` | `220 mV` | Maximum allowed voltage when `GPIO 2 = LOW` (clears ESP32 `ADC1` `~142 mV` 0 V floor) |
+| `CONFIG_APP_THRESH_SINK_MIN_MV` | `250 mV` | Minimum healthy `vOnSink` |
+| `CONFIG_APP_THRESH_SINK_MAX_MV` | `950 mV` | Maximum healthy `vOnSink` |
+| `CONFIG_APP_THRESH_FLOAT_MIN_MV` | `1000 mV` | Minimum healthy `vOnFloat` |
+| `CONFIG_APP_THRESH_DELTA_MIN_MV` | `250 mV` | Minimum voltage rise (`vOnFloat - vOnSink`) when `GPIO 18` releases |
+| `CONFIG_APP_THRESH_SHORT_FLOAT_MV` | `2500 mV` | `vOnFloat` above this indicates missing LED forward drop (suspected short) |
 
 ### 5.3 Fault Classification Decision Table & Retained MQTT Payloads (`led/integrity`)
 
-Rules are evaluated in strict top-to-bottom priority order inside `measureHardwareState()`:
+Rules are evaluated in strict top-to-bottom priority order inside [`main/gpio_integrity.c`](main/gpio_integrity.c):
 
-| Priority | Condition (mV) | `HardwareState` Enum | Retained Payload Published to `led/integrity` |
+| Priority | Condition (mV) | `hw_state_t` Enum | Retained Payload Published to `led/integrity` |
 | :---: | :--- | :--- | :--- |
 | 1 | `vOffSink >= 220` | `HW_UNEXPECTED_VOLTAGE` | `FAULT: unexpected voltage when LOW (suspected: incorrect GPIO mapping or short to 3.3V on GPIO 2/35)` |
 | 2 | `vOffFloat >= 220` | `HW_SUSPECTED_GND` | `FAULT: suspected GND or pull-down fault (suspected: GND or R3 disconnected, or floating Node S)` |
@@ -392,78 +363,70 @@ stateDiagram-v2
     ConfirmedFault --> HW_OK : 3 consecutive healthy checks\nPublish RETAINED OK
 ```
 
-- **3-Sample Confirmation (`CONFIRM_COUNT = 3`):** `updateHardwareIntegrity()` requires `3` consecutive identical classifications (~`15 s` at runtime) before transitioning `confirmedHwState` and setting `integrityPublishPending = true`. This eliminates transient glitches or wire-bounce false alarms.
-- **Retained MQTT Messages:** `tryPublishIntegrity()` publishes with `retain = true` (`mqtt.publish(MQTT_INTEGRITY_TOPIC, msg, true)`), so any dashboard/MQTTX client subscribing later immediately receives the last known hardware health state.
-- **Reconnect Sync & Throttling:** On every MQTT reconnect (`connectMQTT()`), the confirmed state is automatically marked pending and republished. Failed publishes retry no faster than every `5000 ms` (`PUBLISH_RETRY_INTERVAL_MS`).
+- **3-Sample Confirmation (`CONFIRM_COUNT = 3`):** `gpio_integrity_update()` requires `3` consecutive identical classifications (~`15 s` at runtime) before transitioning the confirmed state and setting `s_integrity_publish_pending = true`. This eliminates transient glitches or wire-bounce false alarms.
+- **Retained MQTT Messages:** `try_publish_integrity()` publishes with `retain = 1` (`esp_mqtt_client_publish(..., 0, 0, 1)`), so any dashboard/MQTTX client subscribing later immediately receives the last known hardware health state.
+- **Reconnect Sync & Throttling:** On every `MQTT_EVENT_CONNECTED`, the confirmed state is automatically marked pending and republished. Failed publishes retry no faster than every `5000 ms` (`PUBLISH_RETRY_INTERVAL_MS`).
 
 ### 5.5 Known Physical Limitations
 - **Electrically Indistinguishable Open Faults:** Unplugging `GPIO 2`, unplugging `GPIO 35`, opening `R1`, removing/reversing the LED, or shorting `Node S` to `GND` all yield `~0 V` on `GPIO 35`, so they are grouped under `HW_OPEN_CIRCUIT` with suspected causes listed.
 - **Single Sense Node:** Simultaneous multi-pin disconnections report the electrically dominant fault rather than enumerating each pin.
 - **Non-Guaranteed `GND`/`R3` Detection:** Breadboard leakage and parasitic capacitance vary; elevated `vOffFloat` is therefore reported as a *suspected* pull-down/GND fault.
-- **Recalibration for Different LEDs/Resistors:** Blue/white LEDs (`Vf ≈ 2.8–3.2 V`) or different `R1`/`R2`/`R3` values require inspecting `HW probe (mV)` logs in Development Mode and adjusting `THRESH_*_MV`.
+- **Recalibration for Different LEDs/Resistors:** Blue/white LEDs (`Vf ≈ 2.8–3.2 V`) or different `R1`/`R2`/`R3` values require inspecting `HW probe (mV)` logs in Development Mode (`CONFIG_APP_PRODUCTION_MODE=n`) and adjusting `CONFIG_APP_THRESH_*_MV` in Menuconfig.
 
 ---
 
-## 6. Development Mode vs. Production Mode (`PRODUCTION_MODE`)
+## 6. Development Mode vs. Production Mode (`CONFIG_APP_PRODUCTION_MODE`)
 
-Controlled at the top of `MQTT/MQTT.ino` via preprocessor macro:
+Controlled via **ESP-IDF Menuconfig** (`ESP32 Secure MQTT LED (v4 ESP-IDF)` → `Enable Production Mode`, defined in [`main/Kconfig.projbuild`](main/Kconfig.projbuild)):
 
-```cpp
-#ifndef PRODUCTION_MODE
-#define PRODUCTION_MODE 1   // 1 = Production (minimal Serial), 0 = Development (full debug logs)
-#endif
-```
-
-| Aspect | Development Mode (`PRODUCTION_MODE 0`) | Production Mode (`PRODUCTION_MODE 1`) |
+| Aspect | Development Mode (`CONFIG_APP_PRODUCTION_MODE=n`) | Production Mode (`CONFIG_APP_PRODUCTION_MODE=y`, default) |
 | :--- | :--- | :--- |
 | **ESP-IDF Internal Logs** | Default verbosity | Suppressed via `esp_log_level_set("*", ESP_LOG_NONE)` |
-| **`DEV_PRINT*` Macros** | Expand to `Serial.print/println/printf` | Compiled out to no-ops (`do {} while (0)`) |
-| **Serial Startup & Network Logs** | Full Wi-Fi progress, ESP32 IP, NTP status, Mosquitto IP/port, `tlsClient.lastError()` mbedTLS strings | Suppressed. Prints only `Online.` on connect, or `Offline. Type RESET to reconfigure.` after repeated failures (60 Wi-Fi ticks or 5 MQTT failures) |
-| **MQTT Payload & ADC Telemetry** | Prints every incoming command and every `HW probe (mV) offSink=... onSink=... onFloat=... offFloat=... delta=... I~=...mA` | Suppressed from Serial Monitor |
+| **`DEV_PRINTF` Macro** | Expands to `printf(...) + fflush(stdout)` | Compiled out to a no-op (`do {} while (0)`) |
+| **Serial Startup & Network Logs** | Running A/B slot (`app_0` / `app_1`), Wi-Fi IP, NTP status, Mosquitto URI, A/B confirmation, mbedTLS errors | Suppressed. Prints only `Online.` on connect, or `Offline. Type RESET to reconfigure.` after 60 Wi-Fi ticks |
+| **MQTT Payload & ADC Telemetry** | Prints every incoming command and every `HW probe (mV)` reading | Suppressed from Serial Monitor |
 | **Credential Exposure** | **Never** prints Wi-Fi SSID/password or client private keys | **Never** prints Wi-Fi SSID/password or client private keys |
-| **First-Boot Provisioning & `RESET`** | Fully active | Fully active |
+| **First-Boot Provisioning, `RESET`, `BOOTLOAD`, `ROLLBACK`** | Fully active | Fully active |
 | **Encrypted MQTT Publishing** | Publishes to `led/status` and `led/integrity` | Publishes to `led/status` and `led/integrity` identically |
 
-### Application Runtime Lifecycle (`MQTT/MQTT.ino`)
+### Application Runtime Lifecycle (`main/app_main.c`)
 
 ```mermaid
 flowchart TD
-    S0["setup() starts"] --> S1{"PRODUCTION_MODE == 1?"}
-    S1 -- "YES" --> S1A["Silence ESP-IDF logs\nCompile out DEV_PRINT*"]
-    S1 -- "NO" --> S1B["Enable full Serial debug logs\nPrint partition: app @ 0x090000"]
+    S0["app_main() starts"] --> S1{"CONFIG_APP_PRODUCTION_MODE?"}
+    S1 -- "y (Prod)" --> S1A["Silence ESP-IDF logs\nCompile out DEV_PRINTF"]
+    S1 -- "n (Dev)" --> S1B["Enable Serial debug logs\nPrint running A/B slot (app_0 / app_1)"]
     S1A --> S2
     S1B --> S2
-    S2["Check GPIO 0 (BOOT button)\nHeld LOW? -> enterBootloader()"] --> S3["Configure GPIO 2, GPIO 18 (Open-Drain),\nGPIO 35 (ADC1 12-bit 11dB)"]
-    S3 --> S4{"NvsCreds::load()\nsucceeds?"}
-    S4 -- "NO (Empty/Corrupt)" --> S4A["provisionFromSerial()\n3 prompts (also listens for BOOTLOAD)"]
+    S2["psa_crypto_init() + nvs_flash_init()\nserial_console_init() (GPIO 0 LOW? -> uart_boot)"] --> S3["gpio_integrity_init()\nIf slot already confirmed in boot_meta:\ncancel Stage-2 probation immediately"]
+    S3 --> S4{"nvs_creds_load()\nsucceeds?"}
+    S4 -- "NO (Empty/Corrupt)" --> S4A["serial_console_provision_nvs()\n3 prompts (also listens for BOOTLOAD)"]
     S4 -- "YES" --> S5["Run 3 initial GPIO health probes"]
     S4A --> S5
-    S5 --> S6["setupWiFi() + syncTime() via NTP\n(polled checkSerialReset() for RESET/BOOTLOAD)"]
-    S6 --> S7["Load CA_CERT + CLIENT_CERT + CLIENT_KEY\nconnectMQTT() on port 8883"]
-    S7 --> S8["Subscribe led/control\nPublish 'ESP32 connected' & retained led/integrity\nPrint 'Online.' in Prod mode"]
-    S8 --> L0["loop() repeats continuously:\n1. checkSerialReset() -> RESET / BOOTLOAD / GPIO 0 hold\n2. Reconnect Wi-Fi / MQTT if dropped\n3. mqtt.loop() -> handle ON/OFF commands\n4. Every 5s -> run 4-step GPIO integrity probe\n5. Publish integrity update if state changed"]
+    S5 --> S6["wifi_init_and_connect() + sync_time_ntp()\n(polled serial_console_poll() for RESET/BOOTLOAD/ROLLBACK)"]
+    S6 --> S7["mqtt_start_mtls() on port 8883\n(embedded ca_cert.pem + client_cert.pem + client_key.pem)"]
+    S7 --> S8["MQTT_EVENT_CONNECTED:\n1. boot_meta_confirm_running_app() (cancel rollback!)\n2. Subscribe led/control\n3. Publish 'ESP32 connected' & retained led/integrity\n4. Print 'Online.' in Prod mode"]
+    S8 --> L0["Main loop repeats every 50 ms:\n1. serial_console_poll() -> RESET / BOOTLOAD / ROLLBACK / GPIO 0 hold\n2. Every 5s -> gpio_integrity_update()\n3. try_publish_integrity() if state changed"]
 ```
 
 ---
 
-## 7. Reliability & Security Hardening (`v2.1` → `v3`)
+## 7. Reliability & Security Hardening (`v2.1` → `v4.1`)
 
-1. **Mutual TLS (`mTLS`) & ACL Enforcement (`v3`):**
+1. **Dual-Slot A/B Round-Robin & Automatic Rollback (`v4.1`):**
+   - Updates always target the inactive slot (`last_good_slot ^ 1`); manual rollback (`CMD_ROLLBACK` and UART `ROLLBACK`) requires the backup slot to be **both valid and previously confirmed** (`confirmed == 1`) so an unconfirmed/crashing binary can never be promoted to `last_good_slot`.
+   - `handle_begin()` resets `otadata` away from `target_slot` before erasing, preventing a mid-flash power loss from ever leaving `otadata` pointing at a partially erased partition.
+   - `ensure_boot_partition()` avoids duplicate `otadata` sector writes on `CMD_BOOT` and auto-boot so Stage-2 rollback triggers reliably on the very first crash.
+2. **Mutual TLS (`mTLS`) & ACL Enforcement (`v3`):**
    - `mosquitto/mosquitto.conf` enforces `require_certificate true`, `use_identity_as_username true`, `allow_anonymous false`, and `acl_file aclfile`.
-   - `MQTT/MQTT.ino` loads `CA_CERT`, `CLIENT_CERT`, and `CLIENT_KEY` onto `WiFiClientSecure` and connects without MQTT passwords (`mqtt.connect(MQTT_CLIENT_ID)`), protected by a `#if __has_include("client_cert.h")` compile guard.
-2. **Hardened `nvs_creds.h`:**
-   - Stores the 3 network settings (`wifiSsid`, `wifiPass`, `mqttHost`) encrypted with AES-128-CTR + hardware-TRNG IVs, validates `isPrintableAscii()` and `memchr(plain, '\0', dataLen) == nullptr`, and removes legacy `v2`/`v2.1` `"muser"`/`"mpass"` keys on save.
-   - Uses `prefs.isKey(keyName)` before reading/removing keys and opens NVS read-write (`false`) in `load()` so first boot does not emit noisy ESP-IDF `NVS NOT_FOUND` logs.
-   - `NvsCreds::save()` returns `bool`, allowing `provisionFromSerial()` to detect and retry failed writes.
-3. **Robust Serial Provisioning & `RESET`:**
-   - `drainSerialInput()` clears stray CP2102/USB-bridge boot bytes.
-   - `provisionFromSerial()` waits for Enter (or `START`) with periodic 4 s reminders, supports typing `RESTART` at any of the `[1/3]`–`[3/3]` prompts, rejects spaces in Broker IP, and properly swallows CRLF/LFCR pairs in `readLineBlocking()`.
-   - `checkSerialReset()` is completely non-blocking and works regardless of Serial Monitor line-ending setting (Newline, CR, Both, or even No line ending via a 400 ms inactivity fallback).
-4. **Network & TLS Hardening:**
-   - `PubSubClient` packet buffer set to `512` bytes (`MQTT_BUFFER_SIZE = 512`) so longer `led/integrity` fault messages never truncate or fail to publish.
-   - Explicit timeouts: `TLS_HANDSHAKE_TIMEOUT_S = 15` and `MQTT_SOCKET_TIMEOUT_S = 15`.
-   - Calls `tlsClient.stop()` before each reconnect attempt to cleanly release stale sockets.
-   - Configures `WiFi.persistent(false)` and `WiFi.setAutoReconnect(true)` to avoid wearing flash with redundant Wi-Fi SDK writes.
+   - `main/CMakeLists.txt` embeds `ca_cert.pem`, `client_cert.pem`, and `client_key.pem` via `EMBED_TXTFILES` and fails the build early if gitignored client certs have not been generated.
+3. **Hardened `main/nvs_creds.c`:**
+   - Encrypts `wifi_ssid`, `wifi_pass`, and `mqtt_host` using TF-PSA-Crypto AES-128-CTR keyed to the ESP32 hardware eFuse MAC with fresh hardware-TRNG IVs (`esp_random()`), validating printable ASCII and NUL-termination on decrypt.
+   - NVS resides in its own `0x009000` partition and is preserved untouched across all A/B flashes and rollbacks.
+4. **Robust Non-Blocking UART Console (`main/serial_console.c`):**
+   - Drains stray USB-bridge bytes at boot, supports `START`, `RESTART`, `RESET`, `BOOTLOAD` / `UPDATE`, and `ROLLBACK`, works with any Serial Monitor line ending (including a `400 ms` inactivity fallback), and supports hardware `GPIO 0` (`BOOT` button) re-entry.
+5. **Network & TLS Hardening (`main/app_main.c`):**
+   - `esp_mqtt_client` configured with a `1024`-byte buffer, `15 s` network timeout, `3 s` automatic reconnect, and `WIFI_STORAGE_RAM` to prevent redundant flash wear.
 
 ---
 
@@ -473,21 +436,21 @@ flowchart TD
    ```bash
    cd mosquitto
    ./generate_certs.sh <BROKER_LAN_IP>
-   mosquitto -c mosquitto.conf -v
+   ./start_broker.sh
    ```
    *(In MQTTX, import `mosquitto/certs/ca.crt`, `mosquitto/certs/mqttx.crt`, and `mosquitto/certs/mqttx.key`, leaving Username/Password empty.)*
-2. **Wire the Sensing Circuit (power disconnected):**
-   - `GPIO 2` → `R1 (330 Ω)` → Red LED Anode → LED Cathode (`Node S`).
-   - `Node S` → `R2 (220 Ω)` → `GPIO 18` (do **not** connect to physical `GND`).
-   - `Node S` → sensing jumper → `GPIO 35`, with `R3 (10 kΩ)` from `GPIO 35` to physical `GND` on the ESP32 side.
-3. **Calibrate in Development Mode (`#define PRODUCTION_MODE 0`):**
-   - Upload `MQTT/MQTT.ino`, provision the 3 network settings via Serial Monitor (`115200` baud, `Newline`), and subscribe to `led/status` & `led/integrity` in MQTTX or `mosquitto_sub` (using `mqttx.crt`/`mqttx.key`).
-   - Verify `HW probe (mV)` prints healthy values (`offSink < 220`, `onSink ~480–680`, `onFloat ~1450–1750`, `offFloat < 220`) and `led/integrity` receives retained `OK: GPIO connections healthy`.
-4. **Verify mTLS, ACLs, LED Control & Reversible Fault Injection (~15 s per transition):**
-   - Confirm uncertified `mosquitto_pub` is rejected at TLS handshake (`peer did not return a certificate`) and unauthorized topic publishes return `Not authorized`.
-   - Send `ON` / `OFF` to `led/control` → verify LED state holds steady across periodic 5 s probes.
-   - Unplug LED or `GPIO 2` or `GPIO 35` jumper → verify `FAULT: open circuit or LED removed (...)` → reconnect → `OK: GPIO connections healthy`.
-   - Unplug `GPIO 18` or `R2` → verify `FAULT: virtual GND open (...)` → reconnect → `OK`.
-   - Briefly jumper across LED anode-cathode (`~6 mA` safe) → verify `FAULT: suspected short circuit (...)` → remove jumper → `OK`.
-5. **Deploy in Production Mode (`#define PRODUCTION_MODE 1`):**
-   - Set `#define PRODUCTION_MODE 1`, re-upload, reset ESP32, and confirm Serial Monitor prints **only** `Online.` while `led/control`, `led/status`, and `led/integrity` continue operating over Mutual TLS.
+2. **Build & Install A/B UART Bootloader (One-Time, No JTAG):**
+   ```bash
+   ./tools/idf_build_and_install.sh build-all
+   ./tools/idf_build_and_install.sh build-crash-test
+   ./tools/idf_build_and_install.sh install-bootloader /dev/ttyUSB0
+   ```
+3. **Flash & Verify A/B Round-Robin, Manual Rollback & Automatic Crash Rollback:**
+   - Flash `build/esp32_secure_mqtt_led.bin` into `app_0` (`--version mqtt-v4.1 --monitor 18`) → verify `Online.` and `app_0: CONFIRMED` via `--info`.
+   - Flash `firmware/test_app/build/esp32_test_app.bin` (`--inject-crc-fault 5 --monitor 8`) → verify it automatically targets `app_1` while `app_0` stays untouched and `CONFIRMED`, recovers from the injected CRC error, and confirms `app_1`.
+   - Test `--rollback` (and serial `ROLLBACK`) between `app_0` and `app_1`.
+   - Flash `firmware/test_app/build_crash_test/esp32_test_app.bin` (`--monitor 24`) → verify `abort()` without confirmation triggers `[BOOT] AUTO-ROLLBACK #1`, increments `rollback_count`, invalidates the faulty slot, and automatically boots the untouched backup slot back to `Online.`.
+4. **Verify mTLS, ACLs, LED Control & GPIO Integrity:**
+   - Subscribe with `mqttx.crt`/`mqttx.key` to `led/status` and `led/integrity` → verify retained `OK: GPIO connections healthy`.
+   - Publish `ON` / `OFF` to `led/control` → verify `LED turned ON` / `LED turned OFF` on `led/status` and steady LED state across 5 s probes.
+   - Confirm uncertified clients are rejected at TLS handshake and unauthorized publishes are denied by `mosquitto/aclfile`.

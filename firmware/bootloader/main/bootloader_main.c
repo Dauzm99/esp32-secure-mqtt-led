@@ -14,6 +14,7 @@
 #include "freertos/task.h"
 #include "psa/crypto.h"
 
+#include "boot_meta.h"
 #include "boot_protocol.h"
 
 #define BL_UART_NUM         UART_NUM_0
@@ -25,14 +26,17 @@
 #define FRAME_TIMEOUT_MS    1500ULL
 #define FLASH_VERIFY_BUF    4096U
 
-static const esp_partition_t *s_boot_part = NULL;  // uart_boot (factory @ 0x10000)
-static const esp_partition_t *s_app_part  = NULL;  // app       (ota_0   @ 0x90000)
-static const esp_partition_t *s_meta_part = NULL;  // boot_meta (0x40    @ 0x290000)
+static const esp_partition_t *s_boot_part     = NULL;         // uart_boot (factory @ 0x010000)
+static const esp_partition_t *s_slot_parts[2] = {NULL, NULL}; // app_0 @ 0x070000, app_1 @ 0x220000
+
+static boot_ab_metadata_t   s_meta               = {0};
+static bool                 s_slot_verified[2]   = {false, false};
+static uint8_t              s_boot_candidate     = BOOT_SLOT_NONE;
+static uint8_t              s_target_slot        = 0U;
 
 static bool                 s_stay_in_bootloader = false;
 static bool                 s_host_connected     = false;
 static bool                 s_transfer_active    = false;
-static bool                 s_app_validated      = false;
 static esp_ota_handle_t     s_ota_handle         = 0;
 static boot_begin_payload_t s_active_begin       = {0};
 static uint32_t             s_bytes_written      = 0;
@@ -132,50 +136,16 @@ static void abort_active_transfer(void)
     s_last_written_seq = 0;
 }
 
-static bool read_boot_metadata(boot_metadata_t *meta)
+// Reads back every written byte from the specified app slot and verifies
+// ESP32 image magic (0xE9), IEEE CRC-32, and TF-PSA-Crypto SHA-256.
+static boot_error_code_t verify_slot_flash(uint8_t slot,
+                                           uint32_t expected_size,
+                                           uint32_t expected_crc32,
+                                           const uint8_t expected_sha256[32],
+                                           uint32_t *out_computed_crc)
 {
-    memset(meta, 0, sizeof(*meta));
-    if (s_meta_part == NULL) {
-        return false;
-    }
-    if (esp_partition_read(s_meta_part, 0, meta, sizeof(*meta)) != ESP_OK) {
-        return false;
-    }
-    if (meta->magic != BOOT_META_MAGIC ||
-        meta->struct_version != BOOT_META_VERSION ||
-        meta->valid != 1U) {
-        return false;
-    }
-    return meta->meta_crc32 == boot_meta_compute_crc(meta);
-}
-
-static bool invalidate_boot_metadata(void)
-{
-    if (s_meta_part == NULL) {
-        return false;
-    }
-    return esp_partition_erase_range(s_meta_part, 0, 4096) == ESP_OK;
-}
-
-static bool save_boot_metadata(const boot_metadata_t *meta)
-{
-    if (s_meta_part == NULL) {
-        return false;
-    }
-    if (esp_partition_erase_range(s_meta_part, 0, 4096) != ESP_OK) {
-        return false;
-    }
-    return esp_partition_write(s_meta_part, 0, meta, sizeof(*meta)) == ESP_OK;
-}
-
-// Reads back every written byte from the app flash partition and verifies
-// ESP32 image magic (0xE9), IEEE CRC-32, and PSA SHA-256.
-static boot_error_code_t verify_app_flash(uint32_t expected_size,
-                                          uint32_t expected_crc32,
-                                          const uint8_t expected_sha256[32],
-                                          uint32_t *out_computed_crc)
-{
-    if (s_app_part == NULL || expected_size <= 24U || expected_size > s_app_part->size) {
+    if (slot > 1U || s_slot_parts[slot] == NULL ||
+        expected_size <= 24U || expected_size > s_slot_parts[slot]->size) {
         return BOOT_ERR_SIZE_MISMATCH;
     }
 
@@ -194,7 +164,7 @@ static boot_error_code_t verify_app_flash(uint32_t expected_size,
             to_read = sizeof(s_verify_buf);
         }
 
-        if (esp_partition_read(s_app_part, offset, s_verify_buf, to_read) != ESP_OK) {
+        if (esp_partition_read(s_slot_parts[slot], offset, s_verify_buf, to_read) != ESP_OK) {
             psa_hash_abort(&sha_op);
             return BOOT_ERR_IMAGE_INVALID;
         }
@@ -241,32 +211,80 @@ static boot_error_code_t verify_app_flash(uint32_t expected_size,
     return BOOT_ERR_OK;
 }
 
-static bool validate_stored_app(boot_metadata_t *out_meta)
+static bool validate_slot(uint8_t slot)
 {
-    boot_metadata_t meta;
-    if (!read_boot_metadata(&meta)) {
+    if (slot > 1U || !s_meta.slots[slot].valid) {
         return false;
     }
-    if (verify_app_flash(meta.app_size, meta.app_crc32, meta.app_sha256, NULL) != BOOT_ERR_OK) {
-        return false;
-    }
-    if (out_meta != NULL) {
-        *out_meta = meta;
-    }
-    return true;
+    return verify_slot_flash(slot,
+                             s_meta.slots[slot].app_size,
+                             s_meta.slots[slot].app_crc32,
+                             s_meta.slots[slot].app_sha256,
+                             NULL) == BOOT_ERR_OK;
 }
 
-static void boot_application_now(void)
+// Round-robin slot picker: always flashes the INACTIVE slot so the working backup stays untouched
+static uint8_t select_round_robin_target(void)
 {
-    if (s_app_part == NULL) {
+    if (s_meta.last_good_slot <= 1U && s_slot_verified[s_meta.last_good_slot]) {
+        return (uint8_t)(s_meta.last_good_slot ^ 1U);
+    }
+    if (s_meta.active_slot <= 1U && s_slot_verified[s_meta.active_slot]) {
+        return (uint8_t)(s_meta.active_slot ^ 1U);
+    }
+    return 0U;
+}
+
+static uint8_t select_boot_candidate(void)
+{
+    if (s_meta.active_slot <= 1U && s_slot_verified[s_meta.active_slot]) {
+        return s_meta.active_slot;
+    }
+    if (s_meta.last_good_slot <= 1U && s_slot_verified[s_meta.last_good_slot]) {
+        return s_meta.last_good_slot;
+    }
+    if (s_slot_verified[0]) {
+        return 0U;
+    }
+    if (s_slot_verified[1]) {
+        return 1U;
+    }
+    return BOOT_SLOT_NONE;
+}
+
+// Avoid writing a duplicate otadata sector if the slot is already selected in NEW or VALID state
+// (a duplicate ESP_OTA_IMG_NEW entry would require two crashes before Stage-2 rolls back).
+static bool ensure_boot_partition(uint8_t slot)
+{
+    if (slot > 1U || s_slot_parts[slot] == NULL) {
+        return false;
+    }
+    const esp_partition_t *cur_boot = esp_ota_get_boot_partition();
+    esp_ota_img_states_t cur_state = ESP_OTA_IMG_UNDEFINED;
+    bool already_bootable = (cur_boot == s_slot_parts[slot]) &&
+                            (esp_ota_get_state_partition(s_slot_parts[slot], &cur_state) == ESP_OK) &&
+                            (cur_state == ESP_OTA_IMG_NEW || cur_state == ESP_OTA_IMG_VALID);
+    if (already_bootable) {
+        return true;
+    }
+    return esp_ota_set_boot_partition(s_slot_parts[slot]) == ESP_OK;
+}
+
+static void boot_slot_now(uint8_t slot, const char *reason)
+{
+    if (slot > 1U || s_slot_parts[slot] == NULL) {
         return;
     }
-    if (esp_ota_set_boot_partition(s_app_part) != ESP_OK) {
+    if (!ensure_boot_partition(slot)) {
         uart_puts_if_idle("[BOOT] ERROR: Failed to set active boot partition.\r\n");
         s_stay_in_bootloader = true;
         return;
     }
-    uart_puts_if_idle("[BOOT] Application validated. Jumping to app partition (0x90000)...\r\n");
+    char msg[160];
+    snprintf(msg, sizeof(msg),
+             "[BOOT] %s -> Jumping to %s (0x%06lX)...\r\n",
+             reason, s_slot_parts[slot]->label, (unsigned long)s_slot_parts[slot]->address);
+    uart_puts_if_idle(msg);
     set_led(false);
     vTaskDelay(pdMS_TO_TICKS(120));
     esp_restart();
@@ -280,14 +298,22 @@ static void handle_ping(uint16_t seq)
 
     boot_pong_payload_t pong;
     memset(&pong, 0, sizeof(pong));
-    pong.proto_version  = BOOT_PROTO_VERSION;
-    pong.app_valid      = s_app_validated ? 1U : 0U;
-    pong.max_chunk_size = BOOT_PROTO_MAX_PAYLOAD_SIZE;
-    pong.boot_addr      = s_boot_part ? s_boot_part->address : 0U;
-    pong.boot_size      = s_boot_part ? s_boot_part->size : 0U;
-    pong.app_addr       = s_app_part ? s_app_part->address : 0U;
-    pong.app_size       = s_app_part ? s_app_part->size : 0U;
-    pong.uart_baud      = BOOT_PROTO_UART_BAUD;
+    pong.proto_version     = BOOT_PROTO_VERSION;
+    pong.active_slot       = s_meta.active_slot;
+    pong.last_good_slot    = s_meta.last_good_slot;
+    pong.target_slot       = select_round_robin_target();
+    pong.slot_valid[0]     = s_slot_verified[0] ? 1U : 0U;
+    pong.slot_valid[1]     = s_slot_verified[1] ? 1U : 0U;
+    pong.slot_confirmed[0] = (s_slot_verified[0] && s_meta.slots[0].confirmed) ? 1U : 0U;
+    pong.slot_confirmed[1] = (s_slot_verified[1] && s_meta.slots[1].confirmed) ? 1U : 0U;
+    pong.max_chunk_size    = BOOT_PROTO_MAX_PAYLOAD_SIZE;
+    pong.rollback_count    = s_meta.rollback_count;
+    pong.boot_addr         = s_boot_part ? s_boot_part->address : 0U;
+    pong.boot_size         = s_boot_part ? s_boot_part->size : 0U;
+    pong.slot0_addr        = s_slot_parts[0] ? s_slot_parts[0]->address : 0U;
+    pong.slot1_addr        = s_slot_parts[1] ? s_slot_parts[1]->address : 0U;
+    pong.slot_size         = s_slot_parts[0] ? s_slot_parts[0]->size : 0U;
+    pong.uart_baud         = BOOT_PROTO_UART_BAUD;
     strncpy(pong.boot_version, BOOT_PROTO_BOOTLOADER_VER, sizeof(pong.boot_version) - 1);
 
     send_frame(RESP_PONG, seq, &pong, sizeof(pong));
@@ -299,20 +325,20 @@ static void handle_get_info(uint16_t seq)
     s_stay_in_bootloader = true;
     esp_log_level_set("*", ESP_LOG_NONE);
 
+    // Re-verify both slots cleanly
+    s_slot_verified[0] = validate_slot(0);
+    s_slot_verified[1] = validate_slot(1);
+
     boot_info_payload_t info;
     memset(&info, 0, sizeof(info));
-
-    boot_metadata_t meta;
-    if (validate_stored_app(&meta)) {
-        s_app_validated = true;
-        info.app_valid = 1U;
-        info.app_size  = meta.app_size;
-        info.app_crc32 = meta.app_crc32;
-        memcpy(info.app_sha256, meta.app_sha256, 32);
-        memcpy(info.fw_version, meta.fw_version, sizeof(info.fw_version));
-    } else {
-        s_app_validated = false;
-        info.app_valid = 0U;
+    info.active_slot    = s_meta.active_slot;
+    info.last_good_slot = s_meta.last_good_slot;
+    info.pending_slot   = s_meta.pending_slot;
+    info.rollback_count = s_meta.rollback_count;
+    for (int i = 0; i < 2; i++) {
+        if (s_slot_verified[i]) {
+            info.slots[i] = s_meta.slots[i];
+        }
     }
 
     send_frame(RESP_INFO, seq, &info, sizeof(info));
@@ -328,7 +354,10 @@ static void handle_begin(uint16_t seq, const uint8_t *payload, uint16_t len)
         send_nak(seq, BOOT_ERR_BAD_PAYLOAD, 0);
         return;
     }
-    if (s_app_part == NULL) {
+
+    s_target_slot = select_round_robin_target();
+    const esp_partition_t *target_part = s_slot_parts[s_target_slot];
+    if (target_part == NULL) {
         send_nak(seq, BOOT_ERR_BAD_STATE, 0);
         return;
     }
@@ -339,16 +368,36 @@ static void handle_begin(uint16_t seq, const uint8_t *payload, uint16_t len)
     memcpy(&req, payload, sizeof(req));
     req.fw_version[sizeof(req.fw_version) - 1] = '\0';
 
-    if (req.image_size <= 24U || req.image_size > s_app_part->size) {
+    if (req.image_size <= 24U || req.image_size > target_part->size) {
         send_nak(seq, BOOT_ERR_TOO_LARGE, 0);
         return;
     }
 
-    // Invalidate old BootMetadata first so power loss mid-flash cannot boot a partial app
-    invalidate_boot_metadata();
-    s_app_validated = false;
+    // Invalidate ONLY the target slot's metadata; the backup slot stays 100% untouched!
+    memset(&s_meta.slots[s_target_slot], 0, sizeof(boot_slot_meta_t));
+    s_slot_verified[s_target_slot] = false;
+    if (s_meta.pending_slot == s_target_slot) {
+        s_meta.pending_slot = BOOT_SLOT_NONE;
+    }
+    if (s_meta.last_good_slot == s_target_slot) {
+        s_meta.last_good_slot = BOOT_SLOT_NONE;
+    }
+    if (s_meta.active_slot == s_target_slot) {
+        s_meta.active_slot = (s_meta.last_good_slot <= 1U &&
+                              s_meta.last_good_slot != s_target_slot &&
+                              s_slot_verified[s_meta.last_good_slot])
+                                 ? s_meta.last_good_slot
+                                 : BOOT_SLOT_NONE;
+    }
+    s_boot_candidate = select_boot_candidate();
+    (void)boot_meta_save(&s_meta);
 
-    esp_err_t err = esp_ota_begin(s_app_part, OTA_WITH_SEQUENTIAL_WRITES, &s_ota_handle);
+    // Never leave otadata pointing at a slot we are about to erase
+    if (s_boot_part != NULL && esp_ota_get_boot_partition() == target_part) {
+        (void)esp_ota_set_boot_partition(s_boot_part);
+    }
+
+    esp_err_t err = esp_ota_begin(target_part, OTA_WITH_SEQUENTIAL_WRITES, &s_ota_handle);
     if (err != ESP_OK) {
         send_nak(seq, BOOT_ERR_FLASH_ERASE, 0);
         return;
@@ -375,7 +424,6 @@ static void handle_data(uint16_t seq, const uint8_t *payload, uint16_t len)
         return;
     }
 
-    // Idempotent duplicate handling if host missed previous ACK and retransmitted
     if (s_has_written_packet && seq == s_last_written_seq) {
         send_ack(seq, NULL, 0);
         return;
@@ -435,45 +483,57 @@ static void handle_end(uint16_t seq)
     flags |= BOOT_VALID_FLAG_ESP_IMAGE;
 
     uint32_t computed_crc = 0;
-    boot_error_code_t v_err = verify_app_flash(s_active_begin.image_size,
-                                               s_active_begin.image_crc32,
-                                               s_active_begin.image_sha256,
-                                               &computed_crc);
+    boot_error_code_t v_err = verify_slot_flash(s_target_slot,
+                                                s_active_begin.image_size,
+                                                s_active_begin.image_crc32,
+                                                s_active_begin.image_sha256,
+                                                &computed_crc);
     if (v_err != BOOT_ERR_OK) {
         send_nak(seq, v_err, s_expected_seq);
         return;
     }
     flags |= (BOOT_VALID_FLAG_CRC32 | BOOT_VALID_FLAG_SHA256);
 
-    boot_metadata_t meta;
-    memset(&meta, 0, sizeof(meta));
-    meta.magic          = BOOT_META_MAGIC;
-    meta.struct_version = BOOT_META_VERSION;
-    meta.app_size       = s_active_begin.image_size;
-    meta.app_crc32      = s_active_begin.image_crc32;
-    memcpy(meta.app_sha256, s_active_begin.image_sha256, 32);
-    memcpy(meta.fw_version, s_active_begin.fw_version, sizeof(meta.fw_version));
-    meta.fw_version[sizeof(meta.fw_version) - 1] = '\0';
-    meta.valid          = 1U;
-    meta.meta_crc32     = boot_meta_compute_crc(&meta);
+    // Save validated target slot metadata while preserving last_good_slot as backup!
+    boot_slot_meta_t *slot_meta = &s_meta.slots[s_target_slot];
+    memset(slot_meta, 0, sizeof(*slot_meta));
+    slot_meta->valid     = 1U;
+    slot_meta->confirmed = 0U;  // Enters probation until the new app confirms itself
+    slot_meta->app_size  = s_active_begin.image_size;
+    slot_meta->app_crc32 = s_active_begin.image_crc32;
+    memcpy(slot_meta->app_sha256, s_active_begin.image_sha256, 32);
+    memcpy(slot_meta->fw_version, s_active_begin.fw_version, sizeof(slot_meta->fw_version));
+    slot_meta->fw_version[sizeof(slot_meta->fw_version) - 1] = '\0';
 
-    if (!save_boot_metadata(&meta)) {
+    s_meta.active_slot  = s_target_slot;
+    s_meta.pending_slot = s_target_slot;
+    s_slot_verified[s_target_slot] = true;
+    s_boot_candidate = s_target_slot;
+
+    if (!boot_meta_save(&s_meta)) {
         send_nak(seq, BOOT_ERR_META_WRITE, s_expected_seq);
         return;
     }
     flags |= BOOT_VALID_FLAG_METADATA;
 
-    if (esp_ota_set_boot_partition(s_app_part) != ESP_OK) {
+    if (esp_ota_set_boot_partition(s_slot_parts[s_target_slot]) != ESP_OK) {
         send_nak(seq, BOOT_ERR_SET_BOOT, s_expected_seq);
         return;
     }
     flags |= BOOT_VALID_FLAG_BOOT_SET;
-    s_app_validated = true;
+
+    uint8_t backup = (s_meta.last_good_slot <= 1U && s_meta.last_good_slot != s_target_slot &&
+                      s_slot_verified[s_meta.last_good_slot])
+                         ? s_meta.last_good_slot
+                         : BOOT_SLOT_NONE;
 
     boot_verify_result_t result = {
         .bytes_verified   = s_active_begin.image_size,
         .computed_crc32   = computed_crc,
         .validation_flags = flags,
+        .target_slot      = s_target_slot,
+        .backup_slot      = backup,
+        .reserved         = {0, 0},
     };
     send_ack(seq, &result, sizeof(result));
 }
@@ -485,16 +545,62 @@ static void handle_boot(uint16_t seq)
         send_nak(seq, BOOT_ERR_BAD_STATE, s_expected_seq);
         return;
     }
-    if (!s_app_validated && !validate_stored_app(NULL)) {
+
+    uint8_t slot = select_boot_candidate();
+    if (slot > 1U || !validate_slot(slot)) {
         send_nak(seq, BOOT_ERR_NO_VALID_APP, 0);
         return;
     }
-    if (esp_ota_set_boot_partition(s_app_part) != ESP_OK) {
+
+    if (!ensure_boot_partition(slot)) {
         send_nak(seq, BOOT_ERR_SET_BOOT, 0);
         return;
     }
 
     send_ack(seq, NULL, 0);
+    set_led(false);
+    vTaskDelay(pdMS_TO_TICKS(150));
+    esp_restart();
+}
+
+static void handle_rollback(uint16_t seq)
+{
+    s_host_connected = true;
+    if (s_transfer_active) {
+        send_nak(seq, BOOT_ERR_BAD_STATE, s_expected_seq);
+        return;
+    }
+
+    uint8_t cur = s_meta.active_slot;
+    uint8_t backup = BOOT_SLOT_NONE;
+    if (cur <= 1U) {
+        backup = (uint8_t)(cur ^ 1U);
+    } else if (s_meta.last_good_slot <= 1U) {
+        backup = s_meta.last_good_slot;
+    }
+
+    if (backup > 1U || !s_meta.slots[backup].confirmed || !validate_slot(backup)) {
+        send_nak(seq, BOOT_ERR_NO_BACKUP_SLOT, 0);
+        return;
+    }
+
+    if (esp_ota_set_boot_partition(s_slot_parts[backup]) != ESP_OK) {
+        send_nak(seq, BOOT_ERR_SET_BOOT, 0);
+        return;
+    }
+
+    s_meta.active_slot    = backup;
+    s_meta.last_good_slot = backup;
+    s_meta.pending_slot   = BOOT_SLOT_NONE;
+    s_slot_verified[backup] = true;
+    s_boot_candidate      = backup;
+    if (!boot_meta_save(&s_meta)) {
+        send_nak(seq, BOOT_ERR_META_WRITE, 0);
+        return;
+    }
+
+    uint8_t payload[2] = { backup, cur };
+    send_ack(seq, payload, sizeof(payload));
     set_led(false);
     vTaskDelay(pdMS_TO_TICKS(150));
     esp_restart();
@@ -531,6 +637,9 @@ static void dispatch_frame(const boot_frame_header_t *hdr, const uint8_t *payloa
         break;
     case CMD_GET_INFO:
         handle_get_info(hdr->seq);
+        break;
+    case CMD_ROLLBACK:
+        handle_rollback(hdr->seq);
         break;
     default:
         send_nak(hdr->seq, BOOT_ERR_UNKNOWN_CMD, s_expected_seq);
@@ -616,18 +725,12 @@ static void init_hardware(void)
     gpio_config_t led_cfg = {
         .pin_bit_mask = (1ULL << BL_LED_PIN),
         .mode = GPIO_MODE_OUTPUT,
-        .pull_up_en = GPIO_PULLUP_DISABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE,
     };
     gpio_config(&led_cfg);
 
     gpio_config_t vgnd_cfg = {
         .pin_bit_mask = (1ULL << BL_VGND_PIN),
         .mode = GPIO_MODE_OUTPUT_OD,
-        .pull_up_en = GPIO_PULLUP_DISABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE,
     };
     gpio_config(&vgnd_cfg);
 
@@ -635,19 +738,17 @@ static void init_hardware(void)
         .pin_bit_mask = (1ULL << BL_BOOT_BTN_PIN),
         .mode = GPIO_MODE_INPUT,
         .pull_up_en = GPIO_PULLUP_ENABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE,
     };
     gpio_config(&btn_cfg);
 
     set_led(true);
 
     const uart_config_t uart_cfg = {
-        .baud_rate = BOOT_PROTO_UART_BAUD,
-        .data_bits = UART_DATA_8_BITS,
-        .parity    = UART_PARITY_DISABLE,
-        .stop_bits = UART_STOP_BITS_1,
-        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
+        .baud_rate  = BOOT_PROTO_UART_BAUD,
+        .data_bits  = UART_DATA_8_BITS,
+        .parity     = UART_PARITY_DISABLE,
+        .stop_bits  = UART_STOP_BITS_1,
+        .flow_ctrl  = UART_HW_FLOWCTRL_DISABLE,
         .source_clk = UART_SCLK_DEFAULT,
     };
     uart_driver_install(BL_UART_NUM, 4096, 1024, 0, NULL, 0);
@@ -662,46 +763,104 @@ void app_main(void)
     init_hardware();
     vTaskDelay(pdMS_TO_TICKS(150));
 
-    s_boot_part = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_FACTORY, NULL);
-    s_app_part  = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, NULL);
-    s_meta_part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA,
-                                           (esp_partition_subtype_t)BOOT_META_SUBTYPE,
-                                           "boot_meta");
+    s_boot_part     = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_FACTORY, NULL);
+    s_slot_parts[0] = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, NULL);
+    s_slot_parts[1] = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_1, NULL);
+
+    if (!boot_meta_load(&s_meta)) {
+        boot_meta_init_empty(&s_meta);
+    }
+
+    s_slot_verified[0] = validate_slot(0);
+    s_slot_verified[1] = validate_slot(1);
 
     char banner[256];
     snprintf(banner, sizeof(banner),
-             "\r\n[BOOT] ESP32 Minimal UART Bootloader (%s - Native ESP-IDF)\r\n",
+             "\r\n[BOOT] ESP32 Minimal A/B UART Bootloader (%s - Native ESP-IDF)\r\n",
              BOOT_PROTO_BOOTLOADER_VER);
     uart_puts_if_idle(banner);
 
-    if (s_boot_part && s_app_part) {
+    if (s_boot_part && s_slot_parts[0] && s_slot_parts[1]) {
         snprintf(banner, sizeof(banner),
-                 "[BOOT] Bootloader region : %-10s @ 0x%06lX (%lu KB)\r\n"
-                 "[BOOT] Application region: %-10s @ 0x%06lX (%lu KB)\r\n",
+                 "[BOOT] Bootloader : %-10s @ 0x%06lX (%lu KB)\r\n"
+                 "[BOOT] App Slot 0 : %-10s @ 0x%06lX (%lu KB) [%s]\r\n"
+                 "[BOOT] App Slot 1 : %-10s @ 0x%06lX (%lu KB) [%s]\r\n",
                  s_boot_part->label, (unsigned long)s_boot_part->address, (unsigned long)(s_boot_part->size / 1024U),
-                 s_app_part->label,  (unsigned long)s_app_part->address,  (unsigned long)(s_app_part->size / 1024U));
+                 s_slot_parts[0]->label, (unsigned long)s_slot_parts[0]->address, (unsigned long)(s_slot_parts[0]->size / 1024U),
+                 s_slot_verified[0] ? (s_meta.slots[0].confirmed ? "VALID+CONFIRMED" : "VALID/PENDING") : "EMPTY",
+                 s_slot_parts[1]->label, (unsigned long)s_slot_parts[1]->address, (unsigned long)(s_slot_parts[1]->size / 1024U),
+                 s_slot_verified[1] ? (s_meta.slots[1].confirmed ? "VALID+CONFIRMED" : "VALID/PENDING") : "EMPTY");
         uart_puts_if_idle(banner);
     } else {
-        uart_puts_if_idle("[BOOT] ERROR: Custom partition table missing uart_boot/app regions!\r\n");
+        uart_puts_if_idle("[BOOT] ERROR: Custom A/B partition table missing uart_boot/app_0/app_1!\r\n");
     }
 
-    boot_metadata_t meta;
-    s_app_validated = validate_stored_app(&meta);
     bool boot_btn_held = (gpio_get_level(BL_BOOT_BTN_PIN) == 0);
+
+    // Automatic crash rollback detection:
+    // If we returned to uart_boot while a newly flashed slot was still pending confirmation,
+    // check whether ESP-IDF Stage-2 aborted/invalidated it (or it crashed before confirming).
+    if (s_meta.pending_slot <= 1U && s_slot_parts[s_meta.pending_slot] != NULL &&
+        !s_meta.slots[s_meta.pending_slot].confirmed) {
+        uint8_t failed_slot = s_meta.pending_slot;
+        esp_ota_img_states_t ota_state = ESP_OTA_IMG_UNDEFINED;
+        (void)esp_ota_get_state_partition(s_slot_parts[failed_slot], &ota_state);
+
+        if (ota_state == ESP_OTA_IMG_ABORTED || ota_state == ESP_OTA_IMG_INVALID ||
+            ota_state == ESP_OTA_IMG_PENDING_VERIFY) {
+            uint8_t backup = s_meta.last_good_slot;
+            s_meta.slots[failed_slot].valid = 0U;
+            s_meta.slots[failed_slot].confirmed = 0U;
+            s_slot_verified[failed_slot] = false;
+            s_meta.pending_slot = BOOT_SLOT_NONE;
+            if (s_meta.rollback_count < 255U) {
+                s_meta.rollback_count++;
+            }
+
+            if (backup <= 1U && backup != failed_slot && s_slot_verified[backup]) {
+                s_meta.active_slot = backup;
+                (void)boot_meta_save(&s_meta);
+                snprintf(banner, sizeof(banner),
+                         "[BOOT] AUTO-ROLLBACK #%u: %s failed self-test (ota_state=%d)! "
+                         "Reverting to backup %s ('%s')...\r\n",
+                         (unsigned)s_meta.rollback_count,
+                         s_slot_parts[failed_slot]->label,
+                         (int)ota_state,
+                         s_slot_parts[backup]->label,
+                         s_meta.slots[backup].fw_version);
+                uart_puts_if_idle(banner);
+
+                if (!boot_btn_held) {
+                    boot_slot_now(backup, "AUTO-ROLLBACK verified backup slot");
+                }
+            } else {
+                s_meta.active_slot = BOOT_SLOT_NONE;
+                (void)boot_meta_save(&s_meta);
+                uart_puts_if_idle("[BOOT] Pending app failed self-test and no backup slot exists -> waiting in UART mode.\r\n");
+            }
+        }
+    }
+
+    s_boot_candidate = select_boot_candidate();
 
     if (boot_btn_held) {
         s_stay_in_bootloader = true;
         uart_puts_if_idle("[BOOT] BOOT button held -> staying in UART update mode.\r\n");
-    } else if (s_app_validated) {
+    } else if (s_boot_candidate <= 1U) {
         snprintf(banner, sizeof(banner),
-                 "[BOOT] Valid app detected: '%s' (%lu bytes, CRC32=0x%08lX)\r\n"
-                 "[BOOT] Waiting %llu ms for Python UART host (or auto-booting app)...\r\n",
-                 meta.fw_version, (unsigned long)meta.app_size, (unsigned long)meta.app_crc32,
-                 (unsigned long long)AUTO_BOOT_WAIT_MS);
+                 "[BOOT] Active slot: %s ('%s', %lu B, CRC32=0x%08lX) | Next flash target: app_%u\r\n"
+                 "[BOOT] Waiting %llu ms for Python UART host (or auto-booting %s)...\r\n",
+                 s_slot_parts[s_boot_candidate]->label,
+                 s_meta.slots[s_boot_candidate].fw_version,
+                 (unsigned long)s_meta.slots[s_boot_candidate].app_size,
+                 (unsigned long)s_meta.slots[s_boot_candidate].app_crc32,
+                 (unsigned)select_round_robin_target(),
+                 (unsigned long long)AUTO_BOOT_WAIT_MS,
+                 s_slot_parts[s_boot_candidate]->label);
         uart_puts_if_idle(banner);
     } else {
         s_stay_in_bootloader = true;
-        uart_puts_if_idle("[BOOT] No valid application found -> waiting for UART firmware packets...\r\n");
+        uart_puts_if_idle("[BOOT] No valid application in app_0/app_1 -> waiting for UART firmware packets...\r\n");
     }
 
     s_boot_start_ms = millis_now();
@@ -725,8 +884,9 @@ void app_main(void)
             uart_puts_if_idle("[BOOT] BOOT button pressed -> latched in UART update mode.\r\n");
         }
 
-        if (!s_stay_in_bootloader && s_app_validated && (now - s_boot_start_ms >= AUTO_BOOT_WAIT_MS)) {
-            boot_application_now();
+        if (!s_stay_in_bootloader && s_boot_candidate <= 1U &&
+            (now - s_boot_start_ms >= AUTO_BOOT_WAIT_MS)) {
+            boot_slot_now(s_boot_candidate, "Application validated");
         }
 
         if (!s_transfer_active) {

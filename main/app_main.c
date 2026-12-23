@@ -23,6 +23,7 @@
 #include "psa/crypto.h"
 #include "sdkconfig.h"
 
+#include "boot_meta.h"
 #include "gpio_integrity.h"
 #include "nvs_creds.h"
 #include "serial_console.h"
@@ -202,6 +203,12 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
     case MQTT_EVENT_CONNECTED:
         s_mqtt_connected = true;
         DEV_PRINTF("Mosquitto mTLS connected!\r\n");
+
+        // Self-test passed (NVS + GPIO + Wi-Fi + mTLS MQTT): confirm running A/B slot
+        if (boot_meta_confirm_running_app()) {
+            DEV_PRINTF("A/B slot confirmed valid (rollback cancelled).\r\n");
+        }
+
         esp_mqtt_client_subscribe(event->client, CONFIG_APP_MQTT_CONTROL_TOPIC, 0);
         DEV_PRINTF("Subscribed to topic: %s\r\n", CONFIG_APP_MQTT_CONTROL_TOPIC);
         log_status("ESP32 connected");
@@ -290,7 +297,7 @@ void app_main(void)
 
     serial_console_init();
 
-    DEV_PRINTF("\r\n=== ESP32 LED Control v4 (Native ESP-IDF + mTLS + UART Bootloader - Dev Mode) ===\r\n");
+    DEV_PRINTF("\r\n=== ESP32 LED Control v4.1 (Native ESP-IDF + mTLS + A/B UART Bootloader - Dev Mode) ===\r\n");
 #if !CONFIG_APP_PRODUCTION_MODE
     const esp_partition_t *running = esp_ota_get_running_partition();
     if (running != NULL) {
@@ -301,12 +308,24 @@ void app_main(void)
 
     gpio_integrity_init();
 
+    // If this slot was already confirmed previously (e.g., after an A/B rollback), cancel
+    // Stage-2's probation timer immediately so offline reboots never trigger a false rollback.
+    // Brand-new unconfirmed firmware must still pass full Wi-Fi + mTLS before confirming.
+    {
+        boot_ab_metadata_t meta;
+        uint8_t cur_slot = boot_meta_running_slot();
+        if (cur_slot <= 1U && boot_meta_load(&meta) &&
+            meta.slots[cur_slot].valid && meta.slots[cur_slot].confirmed) {
+            (void)esp_ota_mark_app_valid_cancel_rollback();
+        }
+    }
+
     nvs_credentials_t creds;
     if (!nvs_creds_load(&creds)) {
         serial_console_provision_nvs(&creds);
     } else {
         DEV_PRINTF("Loaded encrypted credentials from NVS.\r\n");
-        DEV_PRINTF("Type RESET to wipe creds, or BOOTLOAD to enter UART bootloader.\r\n");
+        DEV_PRINTF("Type RESET to wipe creds, BOOTLOAD for UART bootloader, or ROLLBACK for backup slot.\r\n");
     }
 
     // Initial boot hardware integrity check (3 readings)

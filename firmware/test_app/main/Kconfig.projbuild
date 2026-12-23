@@ -1,0 +1,10 @@
+menu "ESP32 Test App (v4.1 A/B Rollback Demo)"
+
+    config TEST_APP_SIMULATE_CRASH
+        bool "Simulate fatal crash before confirmation (test automatic A/B rollback)"
+        default n
+        help
+            When enabled, test_app intentionally calls abort() 2 seconds after boot
+            WITHOUT confirming itself, demonstrating automatic rollback to the backup slot.
+
+endmenu
