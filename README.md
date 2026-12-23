@@ -1,14 +1,15 @@
-# ESP32 MQTT LED Control — `v4.1` A/B Round-Robin Bootloader (Native ESP-IDF `v6.1.1` Edition)
+# ESP32 Secure MQTT LED Controller
 
-![Version](https://img.shields.io/badge/Framework-Native%20ESP--IDF%20v6.1.1-blue)
+![Release](https://img.shields.io/badge/Release-v4.1-brightgreen)
+![Framework](https://img.shields.io/badge/Framework-Native%20ESP--IDF%20v6.1.1-blue)
 ![IDE](https://img.shields.io/badge/IDE-Antigravity%20IDE%20%2B%20ESP--IDF%20GUI-indigo)
-![Bootloader](https://img.shields.io/badge/Bootloader-v4.1%20A%2FB%20Round--Robin%20%2B%20Rollback-purple)
+![Bootloader](https://img.shields.io/badge/Bootloader-A%2FB%20Round--Robin%20%2B%20Rollback-purple)
 ![Broker](https://img.shields.io/badge/Broker-Local%20Mosquitto%20(mTLS%208883)-orange)
 ![Security](https://img.shields.io/badge/Security-mTLS%201.2%2B%20%2B%20ACLs%20%2B%20PSA%20AES--128--CTR%20NVS-green)
 
-**100% Native ESP-IDF (`v6.1.1`, zero Arduino dependencies)** `v4.1` ESP32 Secure MQTT LED Controller featuring a **dual-slot A/B round-robin UART bootloader (`app_0` / `app_1`) with RAID-1-style backup preservation, automatic crash rollback, and manual rollback**, pre-configured for **Antigravity IDE** with the official **Espressif ESP-IDF GUI Extension (`espressif.esp-idf-extension`)** and **`esp-clangd`** IntelliSense.
+**100% Native ESP-IDF (`v6.1.1`, zero Arduino dependencies)** ESP32 Secure MQTT LED Controller featuring a **dual-slot A/B round-robin UART bootloader (`app_0` / `app_1`) with RAID-1-style backup preservation, automatic crash rollback, and manual rollback**, pre-configured for **Antigravity IDE** with the official **Espressif ESP-IDF GUI Extension (`espressif.esp-idf-extension`)** and **`esp-clangd`** IntelliSense.
 
-> Looking for the Arduino-ESP32 `v4` version? Switch to the [`v4`](https://github.com/Dauzm99/esp32-secure-mqtt-led/tree/v4) tag.
+> Looking for the Arduino-ESP32 `v4` version? See the [`v4`](https://github.com/Dauzm99/esp32-secure-mqtt-led/releases/tag/v4) release.
 
 ## Antigravity IDE GUI Workflow
 
@@ -33,7 +34,7 @@ Open this repository (or [`esp-idf.code-workspace`](esp-idf.code-workspace) for 
 
 ## Project Evolution (`v1` → `v4.1`)
 
-This repository tracks the incremental progression from a basic public-cloud MQTT subscriber (`v1`) to a locally hosted, **Mutual TLS (mTLS)** authenticated, hardware-fault-detecting IoT node (`v3`), a **custom minimal UART bootloader (`v4`)**, and now **`v4.1` A/B dual-slot round-robin firmware updates with automatic & manual rollback** on native ESP-IDF `v6.1.1`. Previous milestones are preserved via Git tags ([`v1`](https://github.com/Dauzm99/esp32-secure-mqtt-led/tree/v1), [`v1.1`](https://github.com/Dauzm99/esp32-secure-mqtt-led/tree/v1.1), [`v2`](https://github.com/Dauzm99/esp32-secure-mqtt-led/tree/v2), [`v2.1`](https://github.com/Dauzm99/esp32-secure-mqtt-led/tree/v2.1), [`v3`](https://github.com/Dauzm99/esp32-secure-mqtt-led/tree/v3), [`v4`](https://github.com/Dauzm99/esp32-secure-mqtt-led/tree/v4)).
+This repository tracks the incremental progression from a basic public-cloud MQTT subscriber (`v1`) to a locally hosted, **Mutual TLS (mTLS)** authenticated, hardware-fault-detecting IoT node (`v3`), a **custom minimal UART bootloader (`v4`)**, and now **`v4.1` A/B dual-slot round-robin firmware updates with automatic & manual rollback** on native ESP-IDF `v6.1.1`. All milestones are published under GitHub Releases ([`v1`](https://github.com/Dauzm99/esp32-secure-mqtt-led/releases/tag/v1), [`v1.1`](https://github.com/Dauzm99/esp32-secure-mqtt-led/releases/tag/v1.1), [`v2`](https://github.com/Dauzm99/esp32-secure-mqtt-led/releases/tag/v2), [`v2.1`](https://github.com/Dauzm99/esp32-secure-mqtt-led/releases/tag/v2.1), [`v3`](https://github.com/Dauzm99/esp32-secure-mqtt-led/releases/tag/v3), [`v4`](https://github.com/Dauzm99/esp32-secure-mqtt-led/releases/tag/v4), [`v4.1`](https://github.com/Dauzm99/esp32-secure-mqtt-led/releases/tag/v4.1)).
 
 ```mermaid
 flowchart LR
