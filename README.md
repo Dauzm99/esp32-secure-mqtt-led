@@ -1,6 +1,6 @@
 # ESP32 Secure MQTT LED Controller
 
-![Release](https://img.shields.io/badge/Release-v5.0-brightgreen)
+![Release](https://img.shields.io/badge/Release-v5-brightgreen)
 ![Framework](https://img.shields.io/badge/Framework-Native%20ESP--IDF%20v6.1.1-blue)
 ![OTA](https://img.shields.io/badge/OTA-MQTT%20%2B%20mTLS%20HTTPS%20A%2FB-teal)
 ![Bootloader](https://img.shields.io/badge/Bootloader-A%2FB%20Round--Robin%20%2B%20Rollback-purple)
@@ -15,15 +15,15 @@
 
 | Document | Description |
 | :--- | :--- |
-| **[Project Overview](PROJECT_OVERVIEW.md)** | High-level project evolution (`v1` → `v4.1`), release summaries, and feature comparison matrix. |
-| **[Master Documentation](MASTER_DOCUMENTATION.md)** | End-to-end engineering documentation and milestone index across all releases (`v1` → `v4.1`). |
-| **[`v4.1` Technical Documentation](DOCUMENTATION.md)** | Deep-dive engineering reference: 3-stage boot chain, UART frame parser & ARQ recovery, round-robin/rollback state machines, mTLS PKI & ACLs, circuit physics, and NVS design. |
+| **[Project Overview](PROJECT_OVERVIEW.md)** | High-level project evolution (`v1` → `v5`), release summaries, and feature comparison matrix. |
+| **[Master Documentation](MASTER_DOCUMENTATION.md)** | End-to-end engineering documentation and milestone index across all releases (`v1` → `v5`). |
+| **[Technical Documentation](DOCUMENTATION.md)** | Deep-dive engineering reference: 3-stage boot chain, UART frame parser & ARQ recovery, round-robin/rollback state machines, mTLS PKI & ACLs, circuit physics, and NVS design. |
 
 ---
 
-## Project Evolution (`v1` → `v4.1`)
+## Project Evolution (`v1` → `v5`)
 
-This repository tracks the incremental progression from a basic public-cloud MQTT subscriber (`v1`) to a locally hosted, **Mutual TLS (mTLS)** authenticated, hardware-fault-detecting IoT node (`v3`), a **custom minimal UART bootloader (`v4`)**, and now **`v4.1` A/B dual-slot round-robin firmware updates with automatic & manual rollback** on native ESP-IDF `v6.1.1`. All milestones are published under GitHub Releases ([`v1`](https://github.com/Dauzm99/esp32-secure-mqtt-led/releases/tag/v1), [`v1.1`](https://github.com/Dauzm99/esp32-secure-mqtt-led/releases/tag/v1.1), [`v2`](https://github.com/Dauzm99/esp32-secure-mqtt-led/releases/tag/v2), [`v2.1`](https://github.com/Dauzm99/esp32-secure-mqtt-led/releases/tag/v2.1), [`v3`](https://github.com/Dauzm99/esp32-secure-mqtt-led/releases/tag/v3), [`v4`](https://github.com/Dauzm99/esp32-secure-mqtt-led/releases/tag/v4), [`v4.1`](https://github.com/Dauzm99/esp32-secure-mqtt-led/releases/tag/v4.1)).
+This repository tracks the incremental progression from a basic public-cloud MQTT subscriber (`v1`) to a locally hosted, **Mutual TLS (mTLS)** authenticated, hardware-fault-detecting IoT node (`v3`), a **custom minimal UART bootloader (`v4`)**, **dual-slot A/B round-robin updates with automatic rollback on native ESP-IDF (`v4.1`)**, and now **`v5` MQTT-triggered Mutual TLS HTTPS Over-the-Air (OTA) firmware updates with flash read-back SHA-256 verification, probation timeout, and remote rollback**. All milestones are published under GitHub Releases ([`v1`](https://github.com/Dauzm99/esp32-secure-mqtt-led/releases/tag/v1), [`v1.1`](https://github.com/Dauzm99/esp32-secure-mqtt-led/releases/tag/v1.1), [`v2`](https://github.com/Dauzm99/esp32-secure-mqtt-led/releases/tag/v2), [`v2.1`](https://github.com/Dauzm99/esp32-secure-mqtt-led/releases/tag/v2.1), [`v3`](https://github.com/Dauzm99/esp32-secure-mqtt-led/releases/tag/v3), [`v4`](https://github.com/Dauzm99/esp32-secure-mqtt-led/releases/tag/v4), [`v4.1`](https://github.com/Dauzm99/esp32-secure-mqtt-led/releases/tag/v4.1), [`v5`](https://github.com/Dauzm99/esp32-secure-mqtt-led/releases/tag/v5)).
 
 ```mermaid
 flowchart LR
@@ -42,21 +42,22 @@ flowchart LR
 
 ### Feature Comparison Matrix
 
-| Capability | `v1` | `v1.1` | `v2` | `v2.1` | `v3` | `v4` | `v4.1` |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Framework** | Arduino-ESP32 | Arduino-ESP32 | Arduino-ESP32 | Arduino-ESP32 | Arduino-ESP32 | Arduino-ESP32 | **Native ESP-IDF `v6.1.1`** |
-| **MQTT Broker** | Public EMQX | Public EMQX | Local Mosquitto | Local Mosquitto | Local Mosquitto | Local Mosquitto | Local Mosquitto |
-| **Transport & Port** | Plain TCP (`1883`) | Plain TCP (`1883`) | TLS 1.2+ (`8883`) | TLS 1.2+ (`8883`) | Mutual TLS 1.2+ (`8883`) | Mutual TLS 1.2+ (`8883`) | Mutual TLS 1.2+ (`8883`) |
-| **Broker / Client Auth** | None / Anonymous | None / Anonymous | Pinned CA / User+Pass | Pinned CA / User+Pass | Pinned CA / X.509 mTLS | Pinned CA / X.509 mTLS | Pinned CA / X.509 mTLS |
-| **Topic Authorization** | None | None | None | None | Per-CN ACL | Per-CN ACL | Per-CN ACL |
-| **Credential Storage** | Hardcoded | Hardcoded | AES-128-CTR NVS | Hardened NVS | Hardened NVS (3 fields) | Preserved across updates | Preserved across A/B updates |
-| **GPIO Hardware Probe** | No | No | No | 3-pin, 4-step, 8 states | 3-pin, 4-step, 8 states | 3-pin, 4-step, 8 states | 3-pin, 4-step, 8 states |
-| **Prod / Dev Modes** | No | No | No | Yes | Yes | Yes | Yes (`idf.py menuconfig`) |
-| **Custom UART Bootloader** | No | No | No | No | No | Single app (`ota_0`) | **Dual A/B (`app_0` + `app_1`)** |
-| **Auto Crash Rollback & Backup** | No | No | No | No | No | No | **Yes (Round-Robin + Stage-2 + `CMD_ROLLBACK`)** |
+| Capability | `v1` | `v1.1` | `v2` | `v2.1` | `v3` | `v4` | `v4.1` | `v5` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Framework** | Arduino-ESP32 | Arduino-ESP32 | Arduino-ESP32 | Arduino-ESP32 | Arduino-ESP32 | Arduino-ESP32 | Native ESP-IDF `v6.1.1` | **Native ESP-IDF `v6.1.1`** |
+| **MQTT Broker** | Public EMQX | Public EMQX | Local Mosquitto | Local Mosquitto | Local Mosquitto | Local Mosquitto | Local Mosquitto | Local Mosquitto |
+| **Transport & Port** | Plain TCP (`1883`) | Plain TCP (`1883`) | TLS 1.2+ (`8883`) | TLS 1.2+ (`8883`) | Mutual TLS 1.2+ (`8883`) | Mutual TLS 1.2+ (`8883`) | Mutual TLS 1.2+ (`8883`) | Mutual TLS 1.2+ (`8883` + OTA `8443`) |
+| **Broker / Client Auth** | None / Anonymous | None / Anonymous | Pinned CA / User+Pass | Pinned CA / User+Pass | Pinned CA / X.509 mTLS | Pinned CA / X.509 mTLS | Pinned CA / X.509 mTLS | Pinned CA / X.509 mTLS |
+| **Topic Authorization** | None | None | None | None | Per-CN ACL | Per-CN ACL | Per-CN ACL | Per-CN ACL (+ `led/ota/*`) |
+| **Credential Storage** | Hardcoded | Hardcoded | AES-128-CTR NVS | Hardened NVS | Hardened NVS (3 fields) | Preserved across updates | Preserved across A/B updates | Preserved across UART & OTA updates |
+| **GPIO Hardware Probe** | No | No | No | 3-pin, 4-step, 8 states | 3-pin, 4-step, 8 states | 3-pin, 4-step, 8 states | 3-pin, 4-step, 8 states | 3-pin, 4-step, 8 states |
+| **Prod / Dev Modes** | No | No | No | Yes | Yes | Yes | Yes (`idf.py menuconfig`) | Yes (`idf.py menuconfig`) |
+| **Custom UART Bootloader** | No | No | No | No | No | Single app (`ota_0`) | Dual A/B (`app_0` + `app_1`) | Dual A/B (`app_0` + `app_1`) |
+| **Auto Crash Rollback & Backup** | No | No | No | No | No | No | Yes (Round-Robin + Stage-2) | **Yes (+ `90s` Probation Timeout & MQTT Alerts)** |
+| **Over-the-Air (OTA) Updates** | No | No | No | No | No | No | No | **Yes (MQTT Trigger + mTLS HTTPS + Remote Rollback)** |
 
 <details>
-<summary>Summary of Key Milestones (<code>v1</code> → <code>v4.1</code>)</summary>
+<summary>Summary of Key Milestones (<code>v1</code> → <code>v5</code>)</summary>
 
 - **`v1` — Cloud MQTT Foundation:** Basic Wi-Fi Station connectivity and MQTT 3.1.1 control over `broker.emqx.io:1883`, subscriber-only (`esp32/led`) controlling `GPIO 2`.
 - **`v1.1` — Bidirectional Telemetry:** Added `esp32/led/status` with loop-safe topic separation.
@@ -64,7 +65,8 @@ flowchart LR
 - **`v2.1` — Hardware Integrity Monitoring & Production Hardening:** 3-pin sensing topology (`GPIO 2`, open-drain `GPIO 18`, `ADC1_CH7` `GPIO 35`), ~`2.5 ms` 4-step probe with 3-sample debouncing publishing retained telemetry to `led/integrity`, and Production/Development build modes.
 - **`v3` — Full Mutual TLS (mTLS) & Least-Privilege Topic ACLs:** `require_certificate true`, `use_identity_as_username true`, per-CN topic ACLs (`mosquitto/aclfile`), passwordless X.509 auth for ESP32 (`CN=esp32-led-subscriber`) and MQTTX (`CN=mqttx-controller`).
 - **`v4` — Minimal Custom UART Bootloader & Python Packet Flasher:** Separate `uart_boot`, `app`, and `boot_meta` regions, CRC-32 stop-and-wait ARQ UART protocol, and 6-layer read-back CRC-32 + SHA-256 validation before execution.
-- **`v4.1` — Native ESP-IDF + Dual-Slot A/B Round-Robin Firmware Updates & Automatic Rollback:** Replaces the single app slot with two symmetric `1728 KB` application partitions (`app_0` / `app_1`) in a RAID-1 / backup-style round-robin configuration (`v4.1-ab-1.0`, protocol `v2`). Every firmware update writes only to the **inactive** slot so the confirmed working firmware stays untouched as a backup. Enables `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y` so newly flashed firmware boots in probation (`ESP_OTA_IMG_PENDING_VERIFY`): if it passes self-tests (Wi-Fi + mTLS MQTT for main app, 2 s heartbeat for `test_app`), it confirms itself (`boot_meta_confirm_running_app()`); if it crashes or resets before confirming, ESP-IDF Stage-2 aborts the faulty slot and `uart_boot` automatically reverts to the verified backup slot. Supports instant manual rollback via `uart_flasher.py --rollback` (`CMD_ROLLBACK`) or sending `ROLLBACK` on UART.
+- **`v4.1` — Native ESP-IDF + Dual-Slot A/B Round-Robin Firmware Updates & Automatic Rollback:** Replaces the single app slot with two symmetric `1728 KB` application partitions (`app_0` / `app_1`) in a RAID-1 / backup-style round-robin configuration (`v4.1-ab-1.0`, protocol `v2`). Every firmware update writes only to the **inactive** slot so the confirmed working firmware stays untouched as a backup. Enables `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y` for probation self-testing (`boot_meta_confirm_running_app()`), automatic crash rollback, and instant manual rollback (`--rollback` / UART `ROLLBACK`).
+- **`v5` — MQTT-Triggered Mutual TLS HTTPS OTA & Remote A/B Rollback:** Adds wireless Over-the-Air firmware delivery over Mutual TLS HTTPS (`port 8443`) triggered via ACL-protected MQTT topics (`led/ota/command`, `led/ota/status`), full flash read-back SHA-256 + CRC-32 validation prior to switching `otadata`, unified `boot_meta` reconciliation with `auto_rollback` MQTT alerts, a `90s` probation self-test timeout, and a zero-dependency local Python mTLS OTA server & CLI (`tools/ota_server.py`).
 
 </details>
 
@@ -97,7 +99,7 @@ python3 tools/ota_server.py --broker <BROKER_LAN_IP> --rollback
 
 ---
 
-## What's New in `v4.1` (A/B Round-Robin Updates & Automatic Rollback)
+## Dual-Slot A/B Architecture & Custom UART Bootloader (Introduced in `v4.1`, Shared with `v5`)
 
 - **Dual-Slot A/B Partition Table (`partitions.csv`):** Exactly **two** symmetric `1728 KB` application partitions (`app_0` @ `0x070000` and `app_1` @ `0x220000`) alongside `uart_boot` (`factory` @ `0x010000`, `384 KB`), `nvs` (`0x009000`, `20 KB`), `otadata` (`0x00E000`, `8 KB`), and CRC-32-protected `boot_meta` (`0x3D0000`, `64 KB`).
 - **Round-Robin Inactive-Slot Flashing (RAID-1 Backup Safety):** `select_round_robin_target()` in [`firmware/bootloader/main/bootloader_main.c`](firmware/bootloader/main/bootloader_main.c) always flashes `last_good_slot ^ 1` (the **inactive** slot). Power loss, cable unplug, CRC errors, or invalid binaries during a flash only affect the inactive target slot — the confirmed working firmware in the backup slot is never erased or modified.
@@ -108,7 +110,7 @@ python3 tools/ota_server.py --broker <BROKER_LAN_IP> --rollback
 - **Instant Manual Rollback (`--rollback` / `ROLLBACK`):** Switch back to the validated backup A/B slot anytime either from the host (`python3 tools/uart_flasher.py --port /dev/ttyUSB0 --rollback`, using `CMD_ROLLBACK = 0x08`) or directly from a running app's UART console by sending `ROLLBACK`.
 - **Protocol `v2` (`components/boot_protocol/include/boot_protocol.h` & `tools/uart_flasher.py`):** Reports both `app_0` and `app_1` addresses, validity, confirmation state, active/backup/next-target tags, and `rollback_count` via `CMD_PING`/`RESP_PONG` and `CMD_GET_INFO`/`RESP_INFO`.
 
-### Flash Memory Map (4 MB ESP32 — `v4.1` `partitions.csv`)
+### Flash Memory Map (4 MB ESP32 — `partitions.csv`)
 
 | Region | Partition Name | Type / SubType | Start Address | Size | Purpose |
 | :--- | :--- | :--- | :---: | :---: | :--- |
@@ -186,27 +188,30 @@ flowchart TD
 
 ---
 
-## System Architecture (Control Plane & Firmware Update Plane)
+## System Architecture (Control Plane, HTTPS OTA Plane & UART Recovery Plane)
 
 ```mermaid
 flowchart TD
     subgraph Host["Linux Host (BROKER_LAN_IP)"]
         MQTTX["MQTTX / CLI Operator\n(mqttx.crt + mqttx.key\nCN=mqttx-controller)"]
         Mosquitto["Mosquitto Broker (mTLS :8883)\nrequire_certificate true\nuse_identity_as_username true\nacl_file aclfile"]
+        OtaSrv["Python mTLS HTTPS OTA Server\n(tools/ota_server.py :8443)\nssl.CERT_REQUIRED + CN allowlist"]
         Flasher["Python UART Flasher\n(tools/uart_flasher.py)\nProtocol v2 CRC-32 ARQ"]
         MQTTX <-->|"mTLS 1.2+ (localhost:8883)"| Mosquitto
+        OtaSrv <-->|"Trigger / Status (led/ota/*)"| Mosquitto
     end
 
     Router["Wi-Fi Router (Local LAN)"]
 
-    subgraph ESP32["ESP32 DevKit (Native ESP-IDF v6.1.1)"]
+    subgraph ESP32["ESP32 DevKit (Native ESP-IDF v6.1.1 — v5)"]
         Boot["uart_boot (factory @ 0x010000)\nA/B Round-Robin Updater & Rollback Engine"]
         Slots["Active / Backup App Slots\napp_0 (0x070000) | app_1 (0x220000)\n+ boot_meta (0x3D0000)"]
         NVS["Encrypted NVS (0x009000)\nWi-Fi + Broker IP | PSA AES-128-CTR"]
-        Client["esp_mqtt_client + esp-tls (mbedTLS)\nca_cert.pem + client_cert.pem + client_key.pem\n(CN=esp32-led-subscriber)"]
+        Client["esp_mqtt_client + esp-tls + ota_manager\nca_cert.pem + client_cert.pem + client_key.pem\n(CN=esp32-led-subscriber)"]
         GPIO["GPIO 2 (LED) + GPIO 18 (Open-Drain VGND)\n+ GPIO 35 (ADC1_CH7 Sense)"]
 
-        Boot -->|"Writes inactive slot &\nverifies CRC-32 / SHA-256"| Slots
+        Boot -->|"UART flash inactive slot &\nverify CRC-32 / SHA-256"| Slots
+        Client -->|"mTLS HTTPS OTA to inactive slot\n+ flash read-back SHA-256"| Slots
         NVS -->|"Decrypts network creds on boot"| Client
         Client --> GPIO
     end
@@ -214,12 +219,14 @@ flowchart TD
     LED(("External LED Circuit\nR1=330Ω | LED | R2=220Ω | R3=10kΩ"))
 
     Flasher <-->|"USB-UART 115200 baud\nFramed Packets (No JTAG)"| Boot
-    Mosquitto -- "Wi-Fi / mTLS TCP\nled/control : ON / OFF (ACL: read)" --> Router
+    OtaSrv -. "mTLS HTTPS :8443\nFirmware .bin stream" .-> Router
+    Mosquitto -- "Wi-Fi / mTLS TCP\nled/control & led/ota/command (ACL: read)" --> Router
     Router --> Client
-    Client -. "led/status : LED turned ON/OFF\nled/integrity (retained) : OK / FAULT (ACL: write)" .-> Router
+    Client -. "led/status, led/integrity & led/ota/status\n(ACL: write)" .-> Router
     Router -.-> Mosquitto
     GPIO <--> LED
 
+    style OtaSrv fill:#ccfbf1,stroke:#0d9488,color:#134e4a
     style Flasher fill:#fef3c7,stroke:#b45309,color:#78350f
     style Boot fill:#dbeafe,stroke:#2563eb,color:#1e3a8a
     style Slots fill:#dcfce7,stroke:#15803d,color:#14532d
@@ -295,49 +302,51 @@ After **`3` consecutive matching checks** (`~15 s` runtime debounce), the confir
 
 ## Compilation Modes (Production vs. Development)
 
-Configured via `idf.py menuconfig` (`ESP32 Secure MQTT LED (v4 ESP-IDF)` → `Enable Production Mode`) or in [`main/Kconfig.projbuild`](main/Kconfig.projbuild) (`CONFIG_APP_PRODUCTION_MODE`, enabled by default):
+Configured via `idf.py menuconfig` (`ESP32 Secure MQTT LED (v5 ESP-IDF + mTLS HTTPS OTA)` → `Enable Production Mode`) or in [`main/Kconfig.projbuild`](main/Kconfig.projbuild) (`CONFIG_APP_PRODUCTION_MODE`, enabled by default):
 
 - **Production Mode (`CONFIG_APP_PRODUCTION_MODE=y`, default):** Suppresses ESP-IDF internal logs (`esp_log_level_set("*", ESP_LOG_NONE)`), IP address, broker host/port, topic names, payloads, and ADC telemetry on USB Serial Monitor—printing only `Online.` (or `Offline. Type RESET to reconfigure.`). First-boot NVS provisioning, runtime `RESET`, `BOOTLOAD`, `ROLLBACK`, and encrypted MQTT telemetry remain fully active.
 - **Development Mode (`CONFIG_APP_PRODUCTION_MODE=n`):** Prints running slot (`app_0 @ 0x070000` or `app_1 @ 0x220000`), Wi-Fi/NTP/mTLS status, A/B slot confirmation, incoming commands, and `HW probe (mV)` readings with estimated `I_LED`. Credentials are **never** printed in either mode.
 
 ---
 
-## Project Structure (`v4.1` — Native ESP-IDF)
+## Project Structure (`v5` — Native ESP-IDF)
 
 ```text
 .
-├── CMakeLists.txt                       # Root ESP-IDF project (Main mTLS MQTT LED App)
-├── sdkconfig.defaults                   # 4 MB flash, custom partitions.csv, rollback enabled, mTLS defaults
+├── CMakeLists.txt                       # Root ESP-IDF project (Main mTLS MQTT LED + HTTPS OTA App)
+├── sdkconfig.defaults                   # 4 MB flash, custom partitions.csv, rollback enabled, mTLS & OTA defaults
 ├── partitions.csv                       # Custom 4 MB A/B partition table (uart_boot, app_0, app_1, boot_meta)
 ├── components/
-│   └── boot_protocol/                   # Shared ESP-IDF component (protocol v2, CRC-32, boot_meta A/B helpers)
+│   └── boot_protocol/                   # Shared ESP-IDF component (protocol v2, CRC-32, unified boot_meta A/B helpers)
 ├── main/
 │   ├── CMakeLists.txt                   # Embeds mTLS PEM certs via EMBED_TXTFILES
 │   ├── idf_component.yml                # Pulls official espressif/mqtt (^1.0.0)
-│   ├── Kconfig.projbuild                # Menuconfig options (Prod/Dev mode, MQTT, GPIO, ADC thresholds)
-│   ├── app_main.c                       # Wi-Fi, NTP, mTLS MQTT client, A/B slot self-confirm & main loop
+│   ├── Kconfig.projbuild                # Menuconfig options (Prod/Dev mode, MQTT, HTTPS OTA, GPIO, ADC thresholds)
+│   ├── app_main.c                       # Wi-Fi, NTP, mTLS MQTT client, probation timeout, A/B self-confirm & main loop
+│   ├── ota_manager.c / .h               # MQTT-triggered mTLS HTTPS OTA, flash read-back SHA-256 & remote rollback
 │   ├── nvs_creds.c / .h                 # TF-PSA-Crypto AES-128-CTR encrypted NVS (eFuse MAC key)
 │   ├── gpio_integrity.c / .h            # ADC1 oneshot + line-fitting calibration + 4-step probe
 │   ├── serial_console.c / .h            # Non-blocking UART0 console (START/RESTART/RESET/BOOTLOAD/ROLLBACK)
 │   └── certs/                           # ca_cert.pem + gitignored client_cert.pem / client_key.pem
 ├── firmware/
-│   ├── bootloader/                      # Native ESP-IDF v4.1 A/B UART bootloader (factory @ 0x010000, 384 KB)
+│   ├── bootloader/                      # Native ESP-IDF A/B UART bootloader (factory @ 0x010000, 384 KB)
 │   └── test_app/                        # Native ESP-IDF sample test app + CONFIG_TEST_APP_SIMULATE_CRASH option
 ├── tools/
 │   ├── idf_build_and_install.sh         # Builds all targets (+ build-crash-test) & installs bootloader (no JTAG)
-│   ├── uart_flasher.py                  # Python v2 A/B packet flasher, slot inspector & rollback CLI
+│   ├── ota_server.py                    # Local mTLS HTTPS OTA server (:8443) + MQTT trigger, info & rollback CLI
+│   ├── uart_flasher.py                  # Python v2 A/B UART packet flasher, slot inspector & rollback CLI
 │   └── requirements.txt                 # Python dependencies (pyserial)
 ├── hardware/
 │   └── diagram.json                     # Wokwi 3-pin breadboard wiring diagram
 ├── mosquitto/
 │   ├── mosquitto.conf                   # Mosquitto mTLS broker config (port 8883 + CN identity + ACL)
-│   ├── aclfile                          # Per-certificate-CN least-privilege topic ACLs
+│   ├── aclfile                          # Per-certificate-CN least-privilege topic ACLs (led/* & led/ota/*)
 │   ├── generate_certs.sh                # Generates 4-cert mTLS PKI & exports PEMs to main/certs/
 │   └── start_broker.sh                  # Starts Mosquitto from mosquitto/ directory
 ├── wowki_diagram.png                    # Wokwi breadboard circuit diagram
 ├── PROJECT_OVERVIEW.md                  # High-level project evolution & version matrix
 ├── MASTER_DOCUMENTATION.md              # Master engineering documentation across releases
-├── DOCUMENTATION.md                     # Detailed v4.1 technical documentation
+├── DOCUMENTATION.md                     # Detailed technical documentation
 └── README.md                            # Project README
 ```
 
@@ -376,13 +385,13 @@ cd mosquitto
 # Inspect both A/B slots (app_0 & app_1), confirmation state, next round-robin target & rollback counter
 python3 tools/uart_flasher.py --port /dev/ttyUSB0 --info --boot
 
-# 1. Flash main mTLS MQTT app into app_0 (confirms itself after connecting to Mosquitto mTLS)
+# 1. Flash main v5 mTLS MQTT + OTA app into app_0 (confirms itself after connecting to Mosquitto mTLS)
 python3 tools/uart_flasher.py --port /dev/ttyUSB0 \
-  --firmware build/esp32_secure_mqtt_led.bin --version mqtt-v4.1 --monitor 15
+  --firmware build/esp32_secure_mqtt_led.bin --version mqtt-v5 --monitor 15
 
 # 2. Round-robin flash test_app into inactive slot app_1 (app_0 stays untouched as backup!)
 python3 tools/uart_flasher.py --port /dev/ttyUSB0 \
-  --firmware firmware/test_app/build/esp32_test_app.bin --version test-app-v4.1 --inject-crc-fault 5 --monitor 8
+  --firmware firmware/test_app/build/esp32_test_app.bin --version test-app-v5 --inject-crc-fault 5 --monitor 8
 
 # 3. Manual rollback from app_1 back to backup slot app_0 (or type ROLLBACK in Serial Monitor)
 python3 tools/uart_flasher.py --port /dev/ttyUSB0 --rollback --monitor 15
@@ -390,16 +399,34 @@ python3 tools/uart_flasher.py --port /dev/ttyUSB0 --rollback --monitor 15
 # 4. Live automatic crash-rollback demo: flashes crashing firmware into app_1 -> crashes before confirming
 #    -> Stage-2 + uart_boot automatically invalidate app_1, increment Rollbacks, and boot backup app_0!
 python3 tools/uart_flasher.py --port /dev/ttyUSB0 \
-  --firmware firmware/test_app/build_crash_test/esp32_test_app.bin --version crash-test-v4.1 --monitor 24
+  --firmware firmware/test_app/build_crash_test/esp32_test_app.bin --version crash-test-v5 --monitor 24
 ```
-`uart_flasher.py` automatically sends `BOOTLOAD` if a `v4.1` app is running, handshakes with `uart_boot` (`CMD_PING`/`RESP_PONG`), streams `1024`-byte CRC-32-protected packets to the **inactive** A/B slot (`last_good_slot ^ 1`) with automatic ARQ retries, runs 6-layer on-device validation (`CMD_END`), and boots the new slot in probation mode (`CMD_BOOT`).
+`uart_flasher.py` automatically sends `BOOTLOAD` if a `v4.1` / `v5` app is running, handshakes with `uart_boot` (`CMD_PING`/`RESP_PONG`), streams `1024`-byte CRC-32-protected packets to the **inactive** A/B slot (`last_good_slot ^ 1`) with automatic ARQ retries, runs 6-layer on-device validation (`CMD_END`), and boots the new slot in probation mode (`CMD_BOOT`).
 
-### 5. Wire Circuit & Provision ESP32 NVS
+### 5. Wireless mTLS HTTPS OTA Updates (`tools/ota_server.py`)
+Once `v5` is running on the ESP32 and connected to Mosquitto, all subsequent firmware updates and rollbacks can be performed wirelessly over LAN (no USB cable required):
+```bash
+# Query active/backup slots, SHA-256, confirmation state, and rollback count over mTLS MQTT
+python3 tools/ota_server.py --broker <BROKER_LAN_IP> --info
+
+# Serve compiled firmware over mTLS HTTPS (:8443) and trigger OTA over mTLS MQTT
+python3 tools/ota_server.py --host <BROKER_LAN_IP> \
+  --firmware build/esp32_secure_mqtt_led.bin --version v5.0.1 --trigger
+
+# Negative integrity test: send mismatched SHA-256 -> ESP32 aborts before touching otadata
+python3 tools/ota_server.py --host <BROKER_LAN_IP> \
+  --firmware build/esp32_secure_mqtt_led.bin --version v5-bad-hash --corrupt-sha256 --trigger
+
+# Instant wireless rollback to the confirmed backup A/B slot
+python3 tools/ota_server.py --broker <BROKER_LAN_IP> --rollback
+```
+
+### 6. Wire Circuit & Provision ESP32 NVS
 1. With USB disconnected, wire the 3-pin sensing circuit per the **Wiring Diagram** above.
 2. Open Serial Monitor at **`115200` baud** with **Newline** (or **Both NL & CR**) when running the main app.
 3. Press **Enter** (or send `START`) and enter the **3** network settings (`WiFi SSID`, `WiFi Password`, `Mosquitto Broker IP`). Type `RESTART` at any step to start over, `RESET` anytime to wipe NVS, `ROLLBACK` to switch immediately to the backup A/B slot, or `BOOTLOAD` (or hold the `BOOT` button `GPIO 0` for 2 s) to enter the UART bootloader.
 
-### 6. Configure MQTTX (mTLS)
+### 7. Configure MQTTX (mTLS)
 
 | Setting | Value |
 | :--- | :--- |
@@ -409,18 +436,19 @@ python3 tools/uart_flasher.py --port /dev/ttyUSB0 \
 | **Certificate / CA File** | **Self signed** / `mosquitto/certs/ca.crt` |
 | **Client Certificate File** | `mosquitto/certs/mqttx.crt` |
 | **Client Key File** | `mosquitto/certs/mqttx.key` |
-| **Publish Topic** | `led/control` (`ON` / `OFF`, `1` / `0`, `TRUE` / `FALSE`) |
-| **Subscribe Topics** | `led/status` and `led/integrity` |
+| **Publish Topics** | `led/control` (`ON` / `OFF`, `1` / `0`, `TRUE` / `FALSE`) and `led/ota/command` |
+| **Subscribe Topics** | `led/status`, `led/integrity`, and `led/ota/status` |
 
 ---
 
-## Hardware, A/B Rollback & mTLS Verification Checklist
+## Hardware, HTTPS OTA, A/B Rollback & mTLS Verification Checklist
 
 1. **A/B Round-Robin & Backup Preservation:** Flash `esp32_secure_mqtt_led.bin` into `app_0` and verify `Online.` + `CONFIRMED` in `--info`; then flash `test_app` and verify it automatically targets `app_1` while `app_0` remains intact and `CONFIRMED`.
-2. **Manual Rollback:** Run `uart_flasher.py --rollback` (or send `ROLLBACK` over UART) and verify instant switching between `app_0` and `app_1`; verify `--rollback` rejects cleanly with `ERR_NO_BACKUP_SLOT` when the inactive slot is empty/invalid.
-3. **Automatic Crash Rollback:** Flash `firmware/test_app/build_crash_test/esp32_test_app.bin` into the inactive slot; verify it calls `abort()` before confirming, Stage-2 marks it `ABORTED`, `uart_boot` prints `[BOOT] AUTO-ROLLBACK #...`, increments `rollback_count`, invalidates the faulty slot, and automatically boots the backup `mqtt-v4.1` slot back to `Online.`.
-4. **mTLS & ACL Enforcement:** Verify connecting without `--cert`/`--key` is rejected at the TLS layer (`peer did not return a certificate`), and attempting to publish to `led/integrity` using `mqttx.crt` is denied by `mosquitto/aclfile`.
-5. **LED Control & GPIO Integrity:** Subscribe to `led/status` and `led/integrity` (expect retained `OK: GPIO connections healthy`), publish `ON` / `OFF` to `led/control`, and verify reversible open/VGND/short fault injection (~15 s = 3 checks per transition).
+2. **Wireless mTLS HTTPS OTA (`v5`):** Run `tools/ota_server.py --host <BROKER_LAN_IP> --firmware build/esp32_secure_mqtt_led.bin --version v5.0.1 --trigger` and verify streaming into the inactive slot, flash read-back SHA-256 verification, reboot, and slot self-confirmation; test `--corrupt-sha256` to confirm the ESP32 rejects mismatched digests without changing `otadata`.
+3. **Local & Remote Manual Rollback:** Run `tools/ota_server.py --broker <BROKER_LAN_IP> --rollback`, `uart_flasher.py --rollback`, or UART `ROLLBACK` and verify instant switching between confirmed `app_0` and `app_1` (and clean rejection with `ERR_NO_BACKUP_SLOT` when no confirmed backup exists).
+4. **Automatic Crash & Timeout Rollback:** Flash `firmware/test_app/build_crash_test/esp32_test_app.bin` into the inactive slot; verify it calls `abort()` before confirming, Stage-2 marks it `ABORTED`, `uart_boot` / `boot_meta_reconcile_on_boot()` increments `rollback_count`, invalidates the faulty slot, boots the backup `v5` slot back to `Online.`, and publishes an `auto_rollback` event on `led/ota/status`.
+5. **mTLS & ACL Enforcement:** Verify connecting without `--cert`/`--key` is rejected at the TLS layer (`peer did not return a certificate`), and attempting to publish to `led/integrity` or `led/ota/status` using `mqttx.crt` is denied by `mosquitto/aclfile`.
+6. **LED Control & GPIO Integrity:** Subscribe to `led/status` and `led/integrity` (expect retained `OK: GPIO connections healthy`), publish `ON` / `OFF` to `led/control`, and verify reversible open/VGND/short fault injection (~15 s = 3 checks per transition).
 
 ---
 
@@ -429,11 +457,11 @@ python3 tools/uart_flasher.py --port /dev/ttyUSB0 \
 | Symptom / Error | Likely Cause & Fix |
 | :--- | :--- |
 | CMake error: `Missing main/certs/client_cert.pem or main/certs/client_key.pem` | Client cert/key are gitignored. Run `cd mosquitto && ./generate_certs.sh <BROKER_LAN_IP>` first. |
-| Serial Monitor prints only `Online.` (or `Offline. Type RESET to reconfigure.`) | Expected in Production Mode (`CONFIG_APP_PRODUCTION_MODE=y`). Disable it in `idf.py menuconfig` to view connection, mTLS, A/B slot, and ADC debug logs. |
+| Serial Monitor prints only `Online.` (or `Offline. Type RESET to reconfigure.`) | Expected in Production Mode (`CONFIG_APP_PRODUCTION_MODE=y`). Disable it in `idf.py menuconfig` to view connection, mTLS, OTA, A/B slot, and ADC debug logs. |
 | `ERR_NO_BACKUP_SLOT` on `--rollback` | Only one valid confirmed slot currently exists (e.g., fresh install or after an automatic crash rollback invalidated the faulty slot). |
-| Newly flashed main app rolls back before printing `Online.` | In probation mode, the main app confirms itself upon `MQTT_EVENT_CONNECTED`. Verify Wi-Fi, Mosquitto (`./mosquitto/start_broker.sh`), and NVS credentials are reachable before resetting the board during initial probation. |
+| Newly flashed main app rolls back before printing `Online.` | In probation mode, the main app confirms itself upon `MQTT_EVENT_CONNECTED` within `CONFIG_APP_OTA_PROBATION_TIMEOUT_SEC` (`90s`). Verify Wi-Fi, Mosquitto (`./mosquitto/start_broker.sh`), and NVS credentials are reachable. |
 | MQTTX fails to connect (`peer did not return a certificate` / `unknown ca`) | Load **all three** files in MQTTX: CA (`mosquitto/certs/ca.crt`), Client Certificate (`mosquitto/certs/mqttx.crt`), and Client Key (`mosquitto/certs/mqttx.key`), and leave Username/Password empty. Re-import all three whenever `generate_certs.sh` is re-run. |
-| `Denied PUBLISH` / `Not authorized` in Mosquitto log | Expected ACL enforcement: `mqttx-controller` can only publish to `led/control` and read `led/status` & `led/integrity`; `esp32-led-subscriber` can only read `led/control` and write `led/status` & `led/integrity`. |
+| `Denied PUBLISH` / `Not authorized` in Mosquitto log | Expected ACL enforcement: `mqttx-controller` can only publish to `led/control` & `led/ota/command` and read `led/status`, `led/integrity` & `led/ota/status`; `esp32-led-subscriber` gets the inverse. |
 | `unexpected electrical response` on a working LED | Disable Production Mode in `idf.py menuconfig`, read `HW probe (mV)` values, and calibrate `CONFIG_APP_THRESH_*_MV` for the target LED/resistors. |
 
 ---
