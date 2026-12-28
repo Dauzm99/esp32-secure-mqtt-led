@@ -10,6 +10,7 @@ idf_component_register(
         "nvs_creds.c"
         "gpio_integrity.c"
         "serial_console.c"
+        "ota_manager.c"
     INCLUDE_DIRS "."
     EMBED_TXTFILES
         "certs/ca_cert.pem"
@@ -24,6 +25,10 @@ idf_component_register(
         esp_driver_gpio
         esp_driver_uart
         app_update
+        bootloader_support
+        esp_app_format
+        esp_http_client
+        esp_https_ota
         esp_partition
         esp_timer
         mbedtls

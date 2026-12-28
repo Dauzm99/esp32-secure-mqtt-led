@@ -1,4 +1,4 @@
-menu "ESP32 Secure MQTT LED (v4 ESP-IDF)"
+menu "ESP32 Secure MQTT LED (v5 ESP-IDF + mTLS HTTPS OTA)"
 
     config APP_PRODUCTION_MODE
         bool "Enable Production Mode (minimal Serial output)"
@@ -29,6 +29,38 @@ menu "ESP32 Secure MQTT LED (v4 ESP-IDF)"
         config APP_MQTT_INTEGRITY_TOPIC
             string "Retained Publish Topic for Hardware Integrity"
             default "led/integrity"
+
+        config APP_MQTT_OTA_CMD_TOPIC
+            string "Subscribe Topic for OTA Update, Info & Rollback Commands"
+            default "led/ota/command"
+
+        config APP_MQTT_OTA_STATUS_TOPIC
+            string "Publish Topic for OTA Progress, Info & Rollback Events"
+            default "led/ota/status"
+    endmenu
+
+    menu "HTTPS OTA & Probation Settings (v5)"
+        config APP_OTA_REQUIRE_SHA256
+            bool "Require expected SHA-256 hash in MQTT OTA commands"
+            default y
+            help
+                When enabled, rejects MQTT OTA update triggers that omit a 64-char hex
+                SHA-256 digest and aborts before switching otadata if flash read-back
+                verification does not match.
+
+        config APP_OTA_HTTP_TIMEOUT_MS
+            int "HTTPS OTA Network Timeout (ms)"
+            default 15000
+            range 3000 60000
+
+        config APP_OTA_PROBATION_TIMEOUT_SEC
+            int "Probation Self-Test Timeout (seconds, 0 = disabled)"
+            default 90
+            range 0 600
+            help
+                If a newly flashed firmware in ESP_OTA_IMG_PENDING_VERIFY state fails
+                to connect to Mosquitto mTLS within this timeout, the ESP32 reboots
+                unconfirmed so Stage-2 automatically rolls back to the backup A/B slot.
     endmenu
 
     menu "Hardware Pins & GPIO Integrity Thresholds"

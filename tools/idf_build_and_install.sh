@@ -90,10 +90,13 @@ install_bootloader() {
     0x10000  "$bl_build/esp32_uart_bootloader.bin" \
     0x3D0000 "$blank_meta"
 
-  echo "==> Native ESP-IDF v4.1 A/B UART Bootloader installed! Flash applications over UART with:"
-  echo "    python3 tools/uart_flasher.py --port $port --firmware build/esp32_secure_mqtt_led.bin --version mqtt-v4.1 --monitor 10"
+  echo "==> Native ESP-IDF A/B UART Bootloader installed! Flash initial app over UART with:"
+  echo "    python3 tools/uart_flasher.py --port $port --firmware build/esp32_secure_mqtt_led.bin --version mqtt-v5.0 --monitor 10"
   echo "    python3 tools/uart_flasher.py --port $port --firmware firmware/test_app/build/esp32_test_app.bin --version test-app-v4.1 --monitor 6"
   echo "    python3 tools/uart_flasher.py --port $port --rollback --monitor 10"
+  echo ""
+  echo "==> Once v5 is running, push subsequent firmware updates over MQTT + mTLS HTTPS OTA:"
+  echo "    python3 tools/ota_server.py --host <BROKER_LAN_IP> --firmware build/esp32_secure_mqtt_led.bin --version v5.0.1 --trigger"
 }
 
 cmd="${1:-help}"

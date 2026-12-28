@@ -1,12 +1,13 @@
 # ESP32 Secure MQTT LED Controller
 
-![Release](https://img.shields.io/badge/Release-v4.1-brightgreen)
+![Release](https://img.shields.io/badge/Release-v5.0-brightgreen)
 ![Framework](https://img.shields.io/badge/Framework-Native%20ESP--IDF%20v6.1.1-blue)
+![OTA](https://img.shields.io/badge/OTA-MQTT%20%2B%20mTLS%20HTTPS%20A%2FB-teal)
 ![Bootloader](https://img.shields.io/badge/Bootloader-A%2FB%20Round--Robin%20%2B%20Rollback-purple)
 ![Broker](https://img.shields.io/badge/Broker-Local%20Mosquitto%20(mTLS%208883)-orange)
 ![Security](https://img.shields.io/badge/Security-mTLS%201.2%2B%20%2B%20ACLs%20%2B%20PSA%20AES--128--CTR%20NVS-green)
 
-**100% Native ESP-IDF (`v6.1.1`, zero Arduino dependencies)** ESP32 Secure MQTT LED Controller featuring a **dual-slot A/B round-robin UART bootloader (`app_0` / `app_1`) with RAID-1-style backup preservation, automatic crash rollback, and instant manual rollback**, **Mutual TLS (mTLS)** with per-CN topic ACLs, **TF-PSA-Crypto AES-128-CTR encrypted NVS**, and **active 3-pin GPIO hardware fault detection**.
+**100% Native ESP-IDF (`v6.1.1`, zero Arduino dependencies)** ESP32 Secure MQTT LED Controller featuring **MQTT-triggered Mutual TLS (mTLS) HTTPS Over-the-Air (OTA) firmware updates**, a **dual-slot A/B round-robin UART bootloader (`app_0` / `app_1`) with backup preservation, automatic crash/timeout rollback, and local/remote manual rollback**, **Mutual TLS (mTLS)** with per-CN topic ACLs, **TF-PSA-Crypto AES-128-CTR encrypted NVS**, and **active 3-pin GPIO hardware fault detection**.
 
 > Looking for the Arduino-ESP32 `v4` version? See the [`v4`](https://github.com/Dauzm99/esp32-secure-mqtt-led/releases/tag/v4) release.
 
@@ -33,9 +34,10 @@ flowchart LR
     V3["v3\nFull Mutual TLS (mTLS)\nX.509 Client Certs + CN Identity\nPer-CN Topic ACLs"]
     V4["v4\nCustom UART Bootloader\nSeparate Boot/App Regions\nPython Packet Flasher"]
     V41["v4.1 (Native ESP-IDF)\nDual A/B Round-Robin Slots\nBackup Preservation\nAuto & Manual Rollback"]
+    V5["v5 (Native ESP-IDF)\nMQTT-Triggered mTLS HTTPS OTA\nFlash Read-Back SHA-256\nProbation Timeout & Remote Rollback"]
 
-    V1 --> V11 --> V2 --> V21 --> V3 --> V4 --> V41
-    style V41 fill:#dcfce7,stroke:#15803d,color:#14532d
+    V1 --> V11 --> V2 --> V21 --> V3 --> V4 --> V41 --> V5
+    style V5 fill:#dcfce7,stroke:#15803d,color:#14532d
 ```
 
 ### Feature Comparison Matrix
@@ -65,6 +67,33 @@ flowchart LR
 - **`v4.1` — Native ESP-IDF + Dual-Slot A/B Round-Robin Firmware Updates & Automatic Rollback:** Replaces the single app slot with two symmetric `1728 KB` application partitions (`app_0` / `app_1`) in a RAID-1 / backup-style round-robin configuration (`v4.1-ab-1.0`, protocol `v2`). Every firmware update writes only to the **inactive** slot so the confirmed working firmware stays untouched as a backup. Enables `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y` so newly flashed firmware boots in probation (`ESP_OTA_IMG_PENDING_VERIFY`): if it passes self-tests (Wi-Fi + mTLS MQTT for main app, 2 s heartbeat for `test_app`), it confirms itself (`boot_meta_confirm_running_app()`); if it crashes or resets before confirming, ESP-IDF Stage-2 aborts the faulty slot and `uart_boot` automatically reverts to the verified backup slot. Supports instant manual rollback via `uart_flasher.py --rollback` (`CMD_ROLLBACK`) or sending `ROLLBACK` on UART.
 
 </details>
+
+---
+
+## What's New in `v5` (MQTT-Triggered Mutual TLS HTTPS OTA)
+
+- **MQTT Control Plane + mTLS HTTPS Data Plane (`main/ota_manager.c`):** Operators trigger updates, query A/B slot status, or initiate remote rollback over the existing mTLS Mosquitto broker on ACL-protected topics (`led/ota/command` and `led/ota/status`). Firmware binaries stream directly to the **inactive A/B slot** (`app_0` ↔ `app_1`) over **Mutual TLS HTTPS (TLS 1.2+)** reusing the exact same PKI (`ca_cert.pem`, `client_cert.pem`, `client_key.pem`, `server.crt`).
+- **Pre-Switch Flash Read-Back Integrity (`verify_partition_flash()`):** Before `esp_https_ota_finish()` touches `otadata`, the ESP32 reads every written byte back from flash, checks ESP32 image magic (`0xE9`), computes IEEE CRC-32 + TF-PSA-Crypto SHA-256, and aborts cleanly if the digest does not match the `sha256` in the MQTT command.
+- **Unified `boot_meta` + Stage-2 Rollback Reconciliation (`components/boot_protocol/boot_meta.c`):** OTA updates write the exact same `boot_ab_metadata_t` format used by `uart_boot` (`v4.1`), so UART flashing and HTTPS OTA interoperate seamlessly. On startup, `boot_meta_reconcile_on_boot()` detects direct Stage-2 automatic rollbacks, increments `rollback_count`, invalidates the failed slot, and publishes an `auto_rollback` alert to `led/ota/status`.
+- **Probation Self-Test Timeout (`CONFIG_APP_OTA_PROBATION_TIMEOUT_SEC`, default `90s`):** If a newly flashed OTA image in `ESP_OTA_IMG_PENDING_VERIFY` fails to connect to Wi-Fi + mTLS Mosquitto (even without crashing), it automatically reboots unconfirmed so ESP-IDF Stage-2 reverts to the confirmed backup slot.
+- **Local Python mTLS HTTPS OTA Server & Trigger CLI (`tools/ota_server.py`):** Zero-dependency Python server enforcing `ssl.CERT_REQUIRED` + client CN allowlist (`esp32-led-subscriber`), with built-in `--trigger`, `--corrupt-sha256`, `--info`, and `--rollback` modes.
+
+### Quick `v5` OTA Usage
+
+```bash
+# 1. Build v5 firmware (ensure Mosquitto is running with updated mosquitto/aclfile)
+./tools/idf_build_and_install.sh build-app
+
+# 2. Query remote A/B slot status over mTLS MQTT
+python3 tools/ota_server.py --broker <BROKER_LAN_IP> --info
+
+# 3. Serve new firmware over mTLS HTTPS (port 8443), trigger OTA via mTLS MQTT, and watch progress
+python3 tools/ota_server.py --host <BROKER_LAN_IP> \
+  --firmware build/esp32_secure_mqtt_led.bin --version v5.0.1 --trigger
+
+# 4. Trigger instant remote A/B rollback over mTLS MQTT
+python3 tools/ota_server.py --broker <BROKER_LAN_IP> --rollback
+```
 
 ---
 

@@ -26,6 +26,7 @@
 #include "boot_meta.h"
 #include "gpio_integrity.h"
 #include "nvs_creds.h"
+#include "ota_manager.h"
 #include "serial_console.h"
 
 #if CONFIG_APP_PRODUCTION_MODE
@@ -43,15 +44,44 @@ extern const uint8_t client_key_pem_start[]  asm("_binary_client_key_pem_start")
 #define INTEGRITY_CHECK_INTERVAL_MS  5000ULL
 #define PUBLISH_RETRY_INTERVAL_MS    5000ULL
 
-static EventGroupHandle_t      s_wifi_events = NULL;
+static EventGroupHandle_t       s_wifi_events = NULL;
 static esp_mqtt_client_handle_t s_mqtt_client = NULL;
-static volatile bool           s_mqtt_connected = false;
-static volatile bool           s_integrity_publish_pending = false;
-static uint64_t                s_last_publish_try_ms = 0;
+static volatile bool            s_mqtt_connected = false;
+static volatile bool            s_integrity_publish_pending = false;
+static uint64_t                 s_last_publish_try_ms = 0;
+
+static boot_rollback_info_t     s_boot_rollback_info = {0};
+static volatile bool            s_rollback_report_pending = false;
+static volatile bool            s_probation_pending = false;
+static uint64_t                 s_probation_start_ms = 0;
 
 static uint64_t millis_now(void)
 {
     return (uint64_t)(esp_timer_get_time() / 1000ULL);
+}
+
+static void check_probation_timeout(void)
+{
+#if CONFIG_APP_OTA_PROBATION_TIMEOUT_SEC > 0
+    if (!s_probation_pending || s_probation_start_ms == 0) {
+        return;
+    }
+    uint64_t timeout_ms = (uint64_t)CONFIG_APP_OTA_PROBATION_TIMEOUT_SEC * 1000ULL;
+    if (millis_now() - s_probation_start_ms >= timeout_ms) {
+        DEV_PRINTF("\r\n[OTA] Probation timeout (%ds) without mTLS MQTT confirmation -> rebooting for automatic Stage-2 rollback!\r\n",
+                   CONFIG_APP_OTA_PROBATION_TIMEOUT_SEC);
+        vTaskDelay(pdMS_TO_TICKS(150));
+        esp_restart();
+    }
+#endif
+}
+
+static void mqtt_publish_ota_status(const char *json_payload)
+{
+    if (json_payload != NULL && s_mqtt_connected && s_mqtt_client != NULL) {
+        esp_mqtt_client_publish(s_mqtt_client, CONFIG_APP_MQTT_OTA_STATUS_TOPIC,
+                                json_payload, 0, 1, 0);
+    }
 }
 
 static void log_status(const char *msg)
@@ -133,6 +163,7 @@ static void wifi_init_and_connect(const nvs_credentials_t *creds)
     while ((xEventGroupGetBits(s_wifi_events) & WIFI_CONNECTED_BIT) == 0) {
         for (int i = 0; i < 5; i++) {
             serial_console_poll();
+            check_probation_timeout();
             vTaskDelay(pdMS_TO_TICKS(100));
         }
         DEV_PRINTF(".");
@@ -200,18 +231,30 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
 {
     esp_mqtt_event_handle_t event = (esp_mqtt_event_handle_t)event_data;
     switch ((esp_mqtt_event_id_t)event_id) {
-    case MQTT_EVENT_CONNECTED:
+    case MQTT_EVENT_CONNECTED: {
         s_mqtt_connected = true;
         DEV_PRINTF("Mosquitto mTLS connected!\r\n");
 
         // Self-test passed (NVS + GPIO + Wi-Fi + mTLS MQTT): confirm running A/B slot
-        if (boot_meta_confirm_running_app()) {
+        bool newly_confirmed = false;
+        if (boot_meta_confirm_running_app_ex(&newly_confirmed)) {
             DEV_PRINTF("A/B slot confirmed valid (rollback cancelled).\r\n");
         }
+        s_probation_pending = false;
 
         esp_mqtt_client_subscribe(event->client, CONFIG_APP_MQTT_CONTROL_TOPIC, 0);
-        DEV_PRINTF("Subscribed to topic: %s\r\n", CONFIG_APP_MQTT_CONTROL_TOPIC);
+        esp_mqtt_client_subscribe(event->client, CONFIG_APP_MQTT_OTA_CMD_TOPIC, 1);
+        DEV_PRINTF("Subscribed to topics: %s, %s\r\n",
+                   CONFIG_APP_MQTT_CONTROL_TOPIC, CONFIG_APP_MQTT_OTA_CMD_TOPIC);
         log_status("ESP32 connected");
+
+        if (s_rollback_report_pending) {
+            s_rollback_report_pending = false;
+            ota_manager_publish_rollback_event(&s_boot_rollback_info);
+        }
+        if (newly_confirmed) {
+            ota_manager_publish_confirmed_event();
+        }
 
 #if CONFIG_APP_PRODUCTION_MODE
         printf("Online.\r\n");
@@ -222,6 +265,7 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
             s_last_publish_try_ms = 0;
         }
         break;
+    }
 
     case MQTT_EVENT_DISCONNECTED:
         s_mqtt_connected = false;
@@ -229,10 +273,14 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
         break;
 
     case MQTT_EVENT_DATA:
-        if (event->topic != NULL && event->data != NULL &&
-            event->topic_len == (int)strlen(CONFIG_APP_MQTT_CONTROL_TOPIC) &&
-            strncmp(event->topic, CONFIG_APP_MQTT_CONTROL_TOPIC, event->topic_len) == 0) {
-            handle_mqtt_command(event->data, event->data_len);
+        if (event->topic != NULL && event->data != NULL) {
+            if (event->topic_len == (int)strlen(CONFIG_APP_MQTT_CONTROL_TOPIC) &&
+                strncmp(event->topic, CONFIG_APP_MQTT_CONTROL_TOPIC, event->topic_len) == 0) {
+                handle_mqtt_command(event->data, event->data_len);
+            } else if (event->topic_len == (int)strlen(CONFIG_APP_MQTT_OTA_CMD_TOPIC) &&
+                       strncmp(event->topic, CONFIG_APP_MQTT_OTA_CMD_TOPIC, event->topic_len) == 0) {
+                ota_manager_handle_command(event->data, event->data_len);
+            }
         }
         break;
 
@@ -271,7 +319,7 @@ static void mqtt_start_mtls(const nvs_credentials_t *creds)
             .reconnect_timeout_ms = 3000,
         },
         .buffer = {
-            .size = 1024,
+            .size = 2048,
         },
     };
 
@@ -297,7 +345,7 @@ void app_main(void)
 
     serial_console_init();
 
-    DEV_PRINTF("\r\n=== ESP32 LED Control v4.1 (Native ESP-IDF + mTLS + A/B UART Bootloader - Dev Mode) ===\r\n");
+    DEV_PRINTF("\r\n=== ESP32 LED Control v5.0 (Native ESP-IDF + mTLS + A/B HTTPS OTA - Dev Mode) ===\r\n");
 #if !CONFIG_APP_PRODUCTION_MODE
     const esp_partition_t *running = esp_ota_get_running_partition();
     if (running != NULL) {
@@ -308,17 +356,20 @@ void app_main(void)
 
     gpio_integrity_init();
 
-    // If this slot was already confirmed previously (e.g., after an A/B rollback), cancel
-    // Stage-2's probation timer immediately so offline reboots never trigger a false rollback.
-    // Brand-new unconfirmed firmware must still pass full Wi-Fi + mTLS before confirming.
-    {
-        boot_ab_metadata_t meta;
-        uint8_t cur_slot = boot_meta_running_slot();
-        if (cur_slot <= 1U && boot_meta_load(&meta) &&
-            meta.slots[cur_slot].valid && meta.slots[cur_slot].confirmed) {
-            (void)esp_ota_mark_app_valid_cancel_rollback();
-        }
+    // Reconcile A/B metadata: detect direct Stage-2 automatic rollbacks and cancel
+    // probation immediately for slots already confirmed on an earlier boot.
+    if (boot_meta_reconcile_on_boot(&s_boot_rollback_info)) {
+        s_rollback_report_pending = true;
+        DEV_PRINTF("[OTA] Recovered via Stage-2 AUTO-ROLLBACK #%u (failed slot app_%u '%s').\r\n",
+                   (unsigned)s_boot_rollback_info.rollback_count,
+                   (unsigned)s_boot_rollback_info.failed_slot,
+                   s_boot_rollback_info.failed_version);
     }
+
+    ota_manager_init(mqtt_publish_ota_status,
+                     (const char *)ca_cert_pem_start,
+                     (const char *)client_cert_pem_start,
+                     (const char *)client_key_pem_start);
 
     nvs_credentials_t creds;
     if (!nvs_creds_load(&creds)) {
@@ -326,6 +377,14 @@ void app_main(void)
     } else {
         DEV_PRINTF("Loaded encrypted credentials from NVS.\r\n");
         DEV_PRINTF("Type RESET to wipe creds, BOOTLOAD for UART bootloader, or ROLLBACK for backup slot.\r\n");
+    }
+
+    // Start probation self-test deadline only after NVS credentials exist
+    s_probation_pending = boot_meta_is_running_pending_verify();
+    if (s_probation_pending) {
+        s_probation_start_ms = millis_now();
+        DEV_PRINTF("[OTA] Running in PENDING_VERIFY probation (timeout=%ds until mTLS MQTT confirms).\r\n",
+                   CONFIG_APP_OTA_PROBATION_TIMEOUT_SEC);
     }
 
     // Initial boot hardware integrity check (3 readings)
@@ -343,9 +402,11 @@ void app_main(void)
     uint64_t last_check_ms = millis_now();
     while (true) {
         serial_console_poll();
+        check_probation_timeout();
 
         uint64_t now = millis_now();
-        if (now - last_check_ms >= INTEGRITY_CHECK_INTERVAL_MS) {
+        if (!ota_manager_is_in_progress() &&
+            (now - last_check_ms >= INTEGRITY_CHECK_INTERVAL_MS)) {
             last_check_ms = now;
             if (gpio_integrity_update()) {
                 s_integrity_publish_pending = true;
